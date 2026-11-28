@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
 from typing import List
 import json
@@ -118,7 +118,7 @@ def get_personalized_recommendations(
     resolved_user_id = user.id
     user_bookings = (
         db.query(models.Booking)
-        .options()
+        .options(joinedload(models.Booking.package))
         .filter(models.Booking.user_id == resolved_user_id)
         .all()
     )

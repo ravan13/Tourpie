@@ -603,15 +603,18 @@ def _apply_request_body(row: models.TripRequest, body: schemas.TripRequestCreate
 
 
 def _match_request_to_agencies(db: Session, req: models.TripRequest) -> List[models.Agency]:
-    now = _utcnow()
     agencies = db.query(models.Agency).all()
     country = _normalize(req.country or "")
     city = _normalize(req.city or "")
     destination = _normalize(req.destination or "")
     start_date = req.start_date
     end_date = req.end_date
-    results: List[models.Agency] = []
 
+    # In-memory eligibility pass. Only agencies that fail the coverage check need
+    # a package lookup, so their ids are collected for one batched query instead
+    # of one query per agency.
+    matchable: List[models.Agency] = []
+    needs_package_ids: List[int] = []
     for agency in agencies:
         if not _agency_is_matchable(agency):
             continue
@@ -632,42 +635,56 @@ def _match_request_to_agencies(db: Session, req: models.TripRequest) -> List[mod
             elif destination and (destination in norm_countries or destination in norm_cities):
                 destination_match = True
 
+        matchable.append(agency)
         if not destination_match:
-            package_cover = (
-                db.query(models.Package)
-                .filter(models.Package.agency_id == agency.id)
-                .filter(
-                    or_(
-                        func.lower(models.Package.status).in_(list(PACKAGE_STATUSES)),
-                        models.Package.status.is_(None),
-                    )
-                )
-                .filter(
-                    or_(
-                        func.lower(func.coalesce(models.Package.country, "")) == country if country else False,
-                        func.lower(func.coalesce(models.Package.city, "")) == city if city else False,
-                        func.lower(func.coalesce(models.Package.destination, "")) == destination if destination else False,
-                    )
-                )
-                .first()
-            )
-            if not package_cover:
-                continue
+            needs_package_ids.append(agency.id)
 
-        if start_date and end_date:
-            blocked = (
-                db.query(models.AgencyAvailability)
-                .filter(models.AgencyAvailability.agency_id == agency.id)
-                .filter(models.AgencyAvailability.date >= start_date)
-                .filter(models.AgencyAvailability.date <= end_date)
-                .filter(models.AgencyAvailability.is_blocked == True)
-                .first()
+    # One query for every agency that requires package coverage.
+    needs_package = set(needs_package_ids)
+    covered_by_package: set = set()
+    if needs_package:
+        covered_by_package = {
+            row[0]
+            for row in db.query(models.Package.agency_id)
+            .filter(models.Package.agency_id.in_(needs_package))
+            .filter(
+                or_(
+                    func.lower(models.Package.status).in_(list(PACKAGE_STATUSES)),
+                    models.Package.status.is_(None),
+                )
             )
-            if blocked:
-                continue
+            .filter(
+                or_(
+                    func.lower(func.coalesce(models.Package.country, "")) == country if country else False,
+                    func.lower(func.coalesce(models.Package.city, "")) == city if city else False,
+                    func.lower(func.coalesce(models.Package.destination, "")) == destination if destination else False,
+                )
+            )
+            .distinct()
+            .all()
+        }
 
-        results.append(agency)
-    return results
+    eligible = [
+        agency
+        for agency in matchable
+        if agency.id not in needs_package or agency.id in covered_by_package
+    ]
+
+    # One query for the blocked dates of every eligible agency in the range.
+    blocked_by_availability: set = set()
+    if start_date and end_date and eligible:
+        blocked_by_availability = {
+            row[0]
+            for row in db.query(models.AgencyAvailability.agency_id)
+            .filter(models.AgencyAvailability.agency_id.in_([agency.id for agency in eligible]))
+            .filter(models.AgencyAvailability.date >= start_date)
+            .filter(models.AgencyAvailability.date <= end_date)
+            .filter(models.AgencyAvailability.is_blocked == True)
+            .distinct()
+            .all()
+        }
+
+    return [agency for agency in eligible if agency.id not in blocked_by_availability]
 
 
 def _sync_comparison(db: Session, req: models.TripRequest, offer: models.TripOffer) -> None:

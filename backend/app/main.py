@@ -4,6 +4,7 @@ from fastapi.responses import JSONResponse
 from .database import engine, Base
 from .routers import users, packages, bookings, agencies, recommendations, favorites, messages, notifications, community, blog, moderation, trip_marketplace
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .database import SessionLocal, get_db
 from .models import User, UserRole
@@ -234,31 +235,50 @@ def _ensure_columns():
 if _auto_schema:
     _ensure_columns()
 
+def _find_user_by_email(db: Session, email: str):
+    """Case-insensitive user lookup by normalized (trimmed) email."""
+    return (
+        db.query(User)
+        .filter(text("LOWER(email) = LOWER(:email)"))
+        .params(email=email)
+        .first()
+    )
+
 def create_default_admin():
     logger = logging.getLogger(__name__)
 
-    email = os.getenv("DEFAULT_ADMIN_EMAIL")
-    password = os.getenv("DEFAULT_ADMIN_PASSWORD")
+    # Normalize credentials first so whitespace-only values count as missing and their
+    # presence can be checked before a database session is opened.
+    email = (os.getenv("DEFAULT_ADMIN_EMAIL") or "").strip()
+    password = (os.getenv("DEFAULT_ADMIN_PASSWORD") or "").strip()
     full_name = os.getenv("DEFAULT_ADMIN_NAME", "Administrator")
+
+    credentials_provided = bool(email and password)
+
+    # Outside production, missing credentials are skipped without opening a session. In
+    # production the outcome depends on whether an admin already exists, so presence is
+    # re-checked after the existing-admin shortcut below.
+    if not credentials_provided and not _is_prod:
+        logger.warning("Default admin credentials are not configured.")
+        return
 
     db: Session = SessionLocal()
 
     try:
         # In production an existing admin means bootstrap credentials are not required,
-        # so startup may proceed without DEFAULT_ADMIN_EMAIL / DEFAULT_ADMIN_PASSWORD.
+        # so startup may proceed even when they are missing, weak or stale.
         if _is_prod and db.query(User).filter(User.role == UserRole.ADMIN).first():
             logger.info("An admin account already exists; skipping default admin creation.")
             return
 
-        if not email or not password:
-            if _is_prod:
-                raise RuntimeError(
-                    "DEFAULT_ADMIN_EMAIL and DEFAULT_ADMIN_PASSWORD must be configured in production "
-                    "so the first admin account can be created safely."
-                )
-            logger.warning("Default admin credentials are not configured.")
-            return
+        if not credentials_provided:
+            raise RuntimeError(
+                "DEFAULT_ADMIN_EMAIL and DEFAULT_ADMIN_PASSWORD must be configured in production "
+                "so the first admin account can be created safely."
+            )
 
+        # Password strength is validated only after confirming no admin exists, so an
+        # already-provisioned production deployment is never blocked by a stale password.
         try:
             validate_strong_password(password)
         except ValueError as exc:
@@ -270,14 +290,7 @@ def create_default_admin():
             logger.warning("Default admin password is too weak (%s); skipping default admin creation.", exc)
             return
 
-        admin = (
-            db.query(User)
-            .filter(text("LOWER(email) = LOWER(:email)"))
-            .params(email=email)
-            .first()
-        )
-
-        if admin:
+        if _find_user_by_email(db, email):
             logger.info("Default admin already exists.")
             return
 
@@ -291,7 +304,22 @@ def create_default_admin():
         )
 
         db.add(admin)
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            # A concurrent replica may have inserted the same admin between our lookup
+            # and this commit. Roll back the failed transaction and only treat the
+            # conflict as benign when the expected admin now exists.
+            db.rollback()
+            existing = _find_user_by_email(db, email)
+            if existing is None or existing.role != UserRole.ADMIN:
+                raise
+            logger.info("Default admin was created concurrently; treating as success.")
+            return
+        except Exception:
+            db.rollback()
+            raise
+
         db.refresh(admin)
 
         logger.info("Default admin created.")

@@ -1,11 +1,12 @@
-"""Regression tests for the narrowed package lifecycle expiry query (F8 P6 P0).
+"""Regression tests for the package lifecycle expiry/archive pass.
 
 ``_apply_lifecycle_updates`` used to load every non-archived package whose
-``end_date`` was in the past, including packages already in a terminal state
-(``expired``), on every request. The first expiry SELECT now excludes terminal
-statuses (``expired`` / ``archived``) while staying NULL-tolerant, so
-already-expired rows are no longer re-materialised on each call. All other
-behaviour — NULL backfills, expiry/archive transitions, status logs, commit
+``end_date`` was in the past and to back-fill NULL ``status`` / ``created_at`` /
+``updated_at`` on every request. The NULL back-fills now live in a one-time
+migration (``0005_package_null_backfills``), and the columns are NOT NULL, so
+the request path issues no write statements. The expiry SELECT still excludes
+terminal statuses (``expired`` / ``archived``) while staying NULL-tolerant.
+All remaining behaviour — expiry/archive transitions, status logs, commit
 gating and ``AUTO_ARCHIVE_DAYS`` handling — is unchanged.
 
 Isolated in-memory SQLite only; never a production or external database.
@@ -208,28 +209,39 @@ class ExpiryQueryNarrowingTests(_Base):
         self.assertEqual(self._status_logs(), [])
 
 
-class NullBackfillTests(_Base):
-    def test_null_status_backfilled_to_active(self):
-        # No past end_date -> only the status backfill should apply.
-        self._package("N", status=None, end_off=None)
+class RuntimeBackfillRemovedTests(_Base):
+    def test_noop_run_issues_only_two_selects(self):
+        # No NULL back-fills remain in the request path: a healthy run emits
+        # exactly the two lifecycle SELECTs and issues no write statement.
+        self._package("A", status="active", end_off=10)
+        self._package("B", status="active", end_off=None)
         self._finalize()
 
         self._run()
 
-        pkg = self.db.query(models.Package).filter_by(title="N").one()
-        self.assertEqual(pkg.status, "active")
-        self.assertEqual(self._status_logs(), [])
+        self.assertEqual(self.counter.count(), 2)
+        self.assertTrue(
+            all(s.lstrip().lower().startswith("select") for s, _ in self.counter.records),
+            self.counter.records,
+        )
 
-    def test_null_status_with_past_end_date_still_expires(self):
-        # NULL status is backfilled to active, then expired by the same run.
-        self._package("N2", status=None, end_off=-1)
+    def test_lifecycle_columns_are_not_nullable(self):
+        # The columns the migration pinned must be declared NOT NULL on the model.
+        for column in ("status", "created_at", "updated_at"):
+            with self.subTest(column=column):
+                self.assertFalse(models.Package.__table__.c[column].nullable)
+
+    def test_no_backfill_statement_is_emitted(self):
+        self._package("A", status="active", end_off=10)
         self._finalize()
 
         self._run()
 
-        pkg = self.db.query(models.Package).filter_by(title="N2").one()
-        self.assertEqual(pkg.status, "expired")
-        self.assertEqual(len(self._status_logs()), 1)
+        writes = [
+            s for s, _ in self.counter.records
+            if not s.lstrip().lower().startswith("select")
+        ]
+        self.assertEqual(writes, [])
 
 
 class IdempotencyTests(_Base):
@@ -288,7 +300,7 @@ class CommitGatingTests(_Base):
             watcher.close()
 
         self.assertEqual(watcher.commits, 0)
-        self.assertEqual(self.counter.count(), 5)  # 3 UPDATEs + 2 SELECTs
+        self.assertEqual(self.counter.count(), 2)  # 2 SELECTs, no back-fill writes
 
     def test_transition_commits(self):
         self._package("A", status="active", end_off=-1)

@@ -9,8 +9,7 @@ booking (an N+1). The query now applies ``joinedload(models.Booking.package)``
 return (``b.package`` is ``None``) and no per-booking query is issued.
 
 Endpoint-body statement count becomes constant:
-    5 lifecycle statements (3 UPDATE + 2 SELECT) + 1 bookings JOIN
-    + 1 candidate SELECT = 7
+    2 lifecycle scans + 1 bookings JOIN + 1 candidate SELECT = 4
 regardless of the booking count. Response serialization (``Package.agency``) is a
 separate, out-of-scope N+1 and is deliberately not measured here.
 
@@ -39,15 +38,15 @@ from app.database import Base  # noqa: E402
 from app.routers import recommendations  # noqa: E402
 from app.routers.packages import _today_utc  # noqa: E402
 
-# 3 lifecycle UPDATEs + 2 lifecycle scans + 1 bookings JOIN + 1 candidate SELECT.
-FIXED_QUERIES = 7
-# Empty/zero-booking path: first lifecycle + bookings + trending lifecycle
-# (5) + trending SELECT + latest fill SELECT = 12 when trending fills the limit.
-TRENDING_FALLBACK_QUERIES = 12
+# 2 lifecycle scans + 1 bookings JOIN + 1 candidate SELECT (the NULL back-fills
+# moved to the ``0005_package_null_backfills`` migration).
+FIXED_QUERIES = 4
+# Empty/zero-booking path: personalized lifecycle (2) + bookings (1)
+# + trending lifecycle (2) + trending SELECT (1) = 6 when trending fills the limit.
+TRENDING_FALLBACK_QUERIES = 6
 # A lazy many-to-one load of ``Booking.package`` renders exactly:
 #   SELECT ... FROM packages WHERE packages.id = ?
-# (the lifecycle maintenance UPDATE also ends with ``packages.id = ?``, so the
-# statement type is checked as well).
+# (the fragment is only matched against SELECT statements).
 LAZY_PACKAGE_FRAGMENT = "FROM packages WHERE packages.id = ?"
 
 

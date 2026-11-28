@@ -134,9 +134,13 @@ class FakeDb:
 
 
 def build_db(packages, counts=()):
-    """Queue the three lifecycle UPDATEs, two lifecycle scans, the main scan,
-    and (only when there are results) the batched review-count query."""
-    results = [0, 0, 0, [], [], packages]
+    """Queue the two lifecycle scans, the main scan, and (only when there are
+    results) the batched review-count query.
+
+    The three NULL back-fills that used to run in the request path now live in
+    the ``0005_package_null_backfills`` migration, so no UPDATE is queued.
+    """
+    results = [[], [], packages]
     if packages:
         results.append(list(counts))
     return FakeDb(results)
@@ -193,7 +197,7 @@ class CountSemanticsTests(unittest.TestCase):
 
         # The review-count query is the last query issued.
         count_query_index = db.query_calls - 1
-        self.assertEqual(db.query_calls, 7)
+        self.assertEqual(db.query_calls, 4)
         self.assertEqual(db.group_by_calls, 1)
         # Exactly one predicate (package_id IN ...) and no hidden-review filter.
         self.assertEqual(len(db.filter_args[count_query_index]), 1)
@@ -219,14 +223,14 @@ class QueryCountTests(unittest.TestCase):
         return db
 
     def test_one_package_uses_fixed_queries(self):
-        self.assertEqual(self._run(1).query_calls, 7)
+        self.assertEqual(self._run(1).query_calls, 4)
 
     def test_ten_packages_use_fixed_queries(self):
-        self.assertEqual(self._run(10).query_calls, 7)
+        self.assertEqual(self._run(10).query_calls, 4)
 
     def test_fifty_packages_use_fixed_queries(self):
         db = self._run(50)
-        self.assertEqual(db.query_calls, 7)
+        self.assertEqual(db.query_calls, 4)
         # Constant, not one review query per package.
         self.assertLess(db.query_calls, 50)
 
@@ -236,8 +240,8 @@ class QueryCountTests(unittest.TestCase):
         out = search(db, "popular")
 
         self.assertEqual(out, [])
-        # 3 lifecycle UPDATEs + 2 lifecycle scans + 1 main scan; no count query.
-        self.assertEqual(db.query_calls, 6)
+        # 2 lifecycle scans + 1 main scan; no count query.
+        self.assertEqual(db.query_calls, 3)
         self.assertEqual(db.group_by_calls, 0)
 
 
@@ -249,7 +253,7 @@ class OtherSortModesTests(unittest.TestCase):
         out = search(db, "cheapest")
 
         self.assertEqual([p.id for p in out], [2, 3, 1])
-        self.assertEqual(db.query_calls, 6)
+        self.assertEqual(db.query_calls, 3)
         self.assertEqual(db.group_by_calls, 0)
 
 

@@ -349,6 +349,42 @@ def search_packages(
     if hotel_rating_max is not None:
         query = query.filter(models.Package.hotel_rating.is_not(None)).filter(models.Package.hotel_rating <= int(hotel_rating_max))
         
+    def _parse_date(value: Optional[str]) -> Optional[datetime.date]:
+        if not value:
+            return None
+        try:
+            return datetime.date.fromisoformat(value)
+        except Exception:
+            return None
+
+    depart = _parse_date(depart_date)
+    ret = _parse_date(return_date)
+    flex = int(flexible_days or 0)
+    if flex < 0:
+        flex = 0
+    if flex > 14:
+        flex = 14
+
+    # User-supplied travel-window filtering, pushed into SQL. Each predicate
+    # keeps rows whose date column is NULL (matching the previous Python
+    # behaviour, which skipped the check when start_date/end_date was missing)
+    # and uses inclusive boundaries (<= / >=) to match the old strict-inequality
+    # rejections. ``flexible_days`` only widens the depart_date window and is
+    # never applied to return_date. Invalid/empty dates parse to None and add no
+    # predicate, matching the previous behaviour.
+    if depart:
+        if flex:
+            d1 = depart - datetime.timedelta(days=flex)
+            d2 = depart + datetime.timedelta(days=flex)
+            query = query.filter(or_(models.Package.start_date.is_(None), models.Package.start_date <= d2))
+            query = query.filter(or_(models.Package.end_date.is_(None), models.Package.end_date >= d1))
+        else:
+            query = query.filter(or_(models.Package.start_date.is_(None), models.Package.start_date <= depart))
+            query = query.filter(or_(models.Package.end_date.is_(None), models.Package.end_date >= depart))
+    if ret:
+        query = query.filter(or_(models.Package.start_date.is_(None), models.Package.start_date <= ret))
+        query = query.filter(or_(models.Package.end_date.is_(None), models.Package.end_date >= ret))
+
     packages = query.all()
     resolved_currency = _normalize_currency(currency)
 
@@ -387,50 +423,6 @@ def search_packages(
                 filtered.append(p)
             packages = filtered
 
-    def _parse_date(value: Optional[str]) -> Optional[datetime.date]:
-        if not value:
-            return None
-        try:
-            return datetime.date.fromisoformat(value)
-        except Exception:
-            return None
-
-    depart = _parse_date(depart_date)
-    ret = _parse_date(return_date)
-    flex = int(flexible_days or 0)
-    if flex < 0:
-        flex = 0
-    if flex > 14:
-        flex = 14
-
-    if depart or ret:
-        filtered = []
-        for p in packages:
-            start = p.start_date
-            end = p.end_date
-            if depart:
-                d = depart
-                if flex:
-                    d1 = d - datetime.timedelta(days=flex)
-                    d2 = d + datetime.timedelta(days=flex)
-                    if start and d2 < start:
-                        continue
-                    if end and d1 > end:
-                        continue
-                else:
-                    if start and d < start:
-                        continue
-                    if end and d > end:
-                        continue
-            if ret:
-                r = ret
-                if start and r < start:
-                    continue
-                if end and r > end:
-                    continue
-            filtered.append(p)
-        packages = filtered
-    
     # Sorting logic
     if sort_by == "cheapest":
         packages.sort(key=lambda x: _resolve_unit_price(x, resolved_currency))

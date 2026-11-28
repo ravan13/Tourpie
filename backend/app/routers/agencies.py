@@ -728,10 +728,27 @@ def list_agency_reviews(
         .order_by(models.Review.created_at.desc())
         .all()
     )
+    if not reviews:
+        return []
+
+    # The base query uses an inner join on Package, so every review has a
+    # package_id; user_id may be NULL. Fetch the related rows in two batched
+    # queries instead of two queries per review, then build lookup dictionaries.
+    package_ids = {r.package_id for r in reviews if r.package_id is not None}
+    user_ids = {r.user_id for r in reviews if r.user_id is not None}
+    packages = {
+        p.id: p
+        for p in db.query(models.Package).filter(models.Package.id.in_(package_ids)).all()
+    }
+    users = {
+        u.id: u
+        for u in db.query(models.User).filter(models.User.id.in_(user_ids)).all()
+    }
+
     output: List[schemas.AgencyReviewItem] = []
     for r in reviews:
-        pkg = db.query(models.Package).filter(models.Package.id == r.package_id).first()
-        u = db.query(models.User).filter(models.User.id == r.user_id).first()
+        pkg = packages.get(r.package_id)
+        u = users.get(r.user_id)
         output.append(
             schemas.AgencyReviewItem(
                 id=r.id,

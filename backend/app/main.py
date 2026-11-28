@@ -27,10 +27,22 @@ _env_name = (os.getenv("TOURPIE_ENV") or os.getenv("ENVIRONMENT") or os.getenv("
 _is_prod = _env_name in ("prod", "production")
 
 _auto_schema_raw = os.getenv("TOURPIE_AUTO_SCHEMA")
-if _auto_schema_raw is None:
-    _auto_schema = not _is_prod
+_auto_schema_enabled = _auto_schema_raw is not None and _auto_schema_raw.strip() == "1"
+
+if _is_prod:
+    # Production schema is owned exclusively by Alembic. Never create or alter tables
+    # from application startup, and reject an explicit opt-in so a misconfiguration
+    # fails fast instead of silently mutating the production schema.
+    if _auto_schema_enabled:
+        raise RuntimeError(
+            "TOURPIE_AUTO_SCHEMA must not be enabled in production. Automatic schema "
+            "creation and column back-fills are disabled in production; run Alembic "
+            "migrations to manage the database schema."
+        )
+    _auto_schema = False
 else:
-    _auto_schema = _auto_schema_raw.strip() == "1"
+    # Development/test: preserve existing behaviour (default on; an explicit value wins).
+    _auto_schema = True if _auto_schema_raw is None else _auto_schema_enabled
 
 if _auto_schema:
     Base.metadata.create_all(bind=engine)

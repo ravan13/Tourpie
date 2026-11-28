@@ -97,11 +97,14 @@ def resolve_database_sslmode(raw_value, *, is_production: bool) -> str:
     return value
 
 
-def build_connect_args(*, sslmode=None, sslrootcert=None) -> dict:
-    """Build psycopg2 ``connect_args`` for SSL.
+def build_connect_args(*, sslmode=None, sslrootcert=None, connect_timeout=None) -> dict:
+    """Build psycopg2 ``connect_args`` for SSL and the connection timeout.
 
     ``sslmode`` is included only when set, so a mode already carried by the connection
-    URL is left untouched; ``sslrootcert`` is forwarded only when a path is configured.
+    URL is left untouched; ``sslrootcert`` is forwarded only when a path is configured;
+    ``connect_timeout`` (seconds) is forwarded only when a value is supplied, so a
+    database that is unreachable at startup fails within a bounded time instead of
+    waiting for the OS TCP timeout.
     """
     connect_args = {}
     if sslmode:
@@ -109,6 +112,8 @@ def build_connect_args(*, sslmode=None, sslrootcert=None) -> dict:
     certificate = (sslrootcert or "").strip()
     if certificate:
         connect_args["sslrootcert"] = certificate
+    if connect_timeout is not None:
+        connect_args["connect_timeout"] = connect_timeout
     return connect_args
 
 
@@ -130,9 +135,6 @@ else:
     DATABASE_SSLMODE = default_database_sslmode(_is_production)
 
 DATABASE_SSLROOTCERT = (os.getenv("DATABASE_SSLROOTCERT") or "").strip()
-DATABASE_CONNECT_ARGS = build_connect_args(
-    sslmode=DATABASE_SSLMODE, sslrootcert=DATABASE_SSLROOTCERT
-)
 
 # --- Connection pool configuration ------------------------------------------------
 # Tunables for the QueuePool used by PostgreSQL. A bad value (blank, non-numeric or
@@ -140,6 +142,9 @@ DATABASE_CONNECT_ARGS = build_connect_args(
 DEFAULT_DB_POOL_SIZE = 5
 DEFAULT_DB_MAX_OVERFLOW = 10
 DEFAULT_DB_POOL_RECYCLE = 1800
+# Seconds to wait for a PostgreSQL connection before giving up. Without it libpq falls
+# back to the OS TCP timeout, which can leave startup and health probes hanging.
+DEFAULT_DB_CONNECT_TIMEOUT = 5
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +165,28 @@ def coerce_pool_int(raw_value, default, *, name: str) -> int:
         except (TypeError, ValueError):
             value = None
     if value is None or value < 0:
+        if raw:
+            logger.warning("Ignoring invalid %s=%r; using default %d.", name, raw, default)
+        return default
+    return value
+
+
+def coerce_connect_timeout(raw_value, default, *, name: str) -> int:
+    """Coerce the connection timeout to a strictly positive number of seconds.
+
+    Blank, non-numeric and non-positive values fall back to ``default`` with a warning,
+    so a misconfiguration degrades to a safe bounded timeout instead of disabling the
+    timeout entirely. The rejected value is synthesised from a non-secret integer
+    setting, so it is safe to log.
+    """
+    raw = (raw_value or "").strip()
+    value = None
+    if raw:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            value = None
+    if value is None or value <= 0:
         if raw:
             logger.warning("Ignoring invalid %s=%r; using default %d.", name, raw, default)
         return default
@@ -200,6 +227,25 @@ POOL_OPTIONS = build_pool_options(
     pool_size=DB_POOL_SIZE,
     max_overflow=DB_MAX_OVERFLOW,
     pool_recycle=DB_POOL_RECYCLE,
+)
+
+DB_CONNECT_TIMEOUT = coerce_connect_timeout(
+    os.getenv("DATABASE_CONNECT_TIMEOUT"),
+    DEFAULT_DB_CONNECT_TIMEOUT,
+    name="DATABASE_CONNECT_TIMEOUT",
+)
+
+# psycopg2 connect arguments are dialect specific: PostgreSQL receives the SSL settings
+# and the connection timeout, while other dialects - notably the SQLite URL used by the
+# test suite - receive nothing, so no PostgreSQL-only keyword is forced onto them.
+DATABASE_CONNECT_ARGS = (
+    build_connect_args(
+        sslmode=DATABASE_SSLMODE,
+        sslrootcert=DATABASE_SSLROOTCERT,
+        connect_timeout=DB_CONNECT_TIMEOUT,
+    )
+    if _is_postgres_url(SQLALCHEMY_DATABASE_URL)
+    else {}
 )
 
 engine = create_engine(

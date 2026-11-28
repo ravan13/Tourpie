@@ -4,7 +4,9 @@ Verifies that:
   * A duplicate-key ``IntegrityError`` caused by a concurrent replica creating the same
     admin is treated as success (rollback, re-query, expected admin found).
   * Any other ``IntegrityError`` (no row, or a different role) is re-raised.
-  * Non-integrity commit failures roll back and re-raise.
+  * A database outage (``OperationalError``) during any bootstrap database operation -
+    the existing-admin lookup, the email lookup and the commit - rolls back, is logged
+    once without credentials, and is re-raised as a safe ``RuntimeError``.
   * The failed transaction is rolled back and the session is always closed.
   * Credentials are trimmed and their presence checked before a session is opened;
     password strength is validated only once no existing admin has been found, so an
@@ -122,11 +124,12 @@ def run(name, *, prod, email, password, email_responses=(), admin_row=None, comm
 
     m.SessionLocal = factory
 
-    outcome = {"name": name, "raised": None}
+    outcome = {"name": name, "raised": None, "message": ""}
     try:
         m.create_default_admin()
     except BaseException as exc:  # recorded for assertions; no swallowing in prod code
         outcome["raised"] = type(exc).__name__
+        outcome["message"] = str(exc)
 
     outcome["session_opened"] = bool(created)
     session = created[0] if created else None
@@ -257,12 +260,22 @@ class AdminBootstrapConcurrencyTests(unittest.TestCase):
         self.assertEqual(result["rollback_calls"], 1)
         self.assertTrue(result["closed"])
 
-    def test_non_integrity_commit_failure_rolls_back_and_reraise(self):
+    def test_commit_operational_error_becomes_safe_runtime_error(self):
+        # A database outage while committing must roll back and must not surface the raw
+        # driver error: it becomes a clear, credential-free RuntimeError.
         result = self.scenario("dev_commit_operational_error")
-        self.assertEqual(result["raised"], "OperationalError")
+        self.assertEqual(result["raised"], "RuntimeError")
         self.assertEqual(result["rollback_calls"], 1)
         self.assertEqual(result["refresh_calls"], 0)
         self.assertTrue(result["closed"])
+
+    def test_commit_operational_error_message_is_safe(self):
+        result = self.scenario("dev_commit_operational_error")
+        message = result["message"]
+        self.assertIn("Database is unreachable", message)
+        self.assertNotIn("://", message)
+        self.assertNotIn("5432", message)
+        self.assertNotIn("connection lost", message)
 
     def test_whitespace_only_credentials_are_treated_as_missing(self):
         result = self.scenario("dev_whitespace_credentials")

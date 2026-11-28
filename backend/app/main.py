@@ -4,7 +4,7 @@ from fastapi.responses import JSONResponse
 from .database import engine, Base
 from .routers import users, packages, bookings, agencies, recommendations, favorites, messages, notifications, community, blog, moderation, trip_marketplace
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 from .database import SessionLocal, get_db
 from .models import User, UserRole
@@ -48,6 +48,8 @@ if _auto_schema:
     Base.metadata.create_all(bind=engine)
 
 def _ensure_columns():
+    logger = logging.getLogger(__name__)
+
     ddl = [
         "ALTER TABLE packages ADD COLUMN IF NOT EXISTS region VARCHAR",
         "ALTER TABLE packages ADD COLUMN IF NOT EXISTS package_type VARCHAR",
@@ -240,8 +242,14 @@ def _ensure_columns():
                 conn.execute(text("CREATE INDEX IF NOT EXISTS idx_trip_booking_reviews_user_id_idx ON trip_booking_reviews(user_id)"))
                 conn.execute(text("CREATE INDEX IF NOT EXISTS idx_trip_booking_reviews_agency_id_idx ON trip_booking_reviews(agency_id)"))
             except Exception:
-                pass
+                logger.warning(
+                    "Skipped optional index back-fill; the schema may be incomplete."
+                )
     except Exception:
+        logger.warning(
+            "Schema column back-fill could not be applied; the database may be "
+            "unavailable or the schema may be incomplete."
+        )
         return
 
 if _auto_schema:
@@ -328,14 +336,22 @@ def create_default_admin():
                 raise
             logger.info("Default admin was created concurrently; treating as success.")
             return
-        except Exception:
-            db.rollback()
-            raise
 
         db.refresh(admin)
 
         logger.info("Default admin created.")
 
+    except OperationalError:
+        # Any database operation during bootstrap - the existing-admin lookup, the email
+        # lookup and the commit - raises OperationalError when the server is unreachable.
+        # Fail fast (the production policy) with one clean, credential-free message: no
+        # connection URL, host, port, database name or driver detail is logged or surfaced.
+        db.rollback()
+        logger.error("Database is unreachable during startup; admin bootstrap aborted.")
+        raise RuntimeError(
+            "Database is unreachable during startup; aborting startup instead of "
+            "continuing with an uninitialized application."
+        ) from None
     finally:
         db.close()
 

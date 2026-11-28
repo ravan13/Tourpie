@@ -170,52 +170,120 @@ def _offer_to_snapshot_dict(offer: models.TripOffer) -> dict:
     return out
 
 
-def _enrich_booking_summary(db: Session, booking: models.TripBooking) -> None:
-    req = db.query(models.TripRequest).filter(models.TripRequest.id == booking.trip_request_id).first()
-    if req:
-        booking.request_code = getattr(req, "request_code", None)
-        booking.destination = getattr(req, "destination", None)
-        booking.start_date = getattr(req, "start_date", None)
-        booking.end_date = getattr(req, "end_date", None)
-        booking.duration = getattr(req, "duration", None)
-    offer = db.query(models.TripOffer).filter(models.TripOffer.id == booking.trip_offer_id).first()
-    if offer:
-        booking.total_price = _effective_offer_price(offer)
-        booking.currency = _normalize_currency(getattr(offer, "currency", None))
-    agency = db.query(models.Agency).filter(models.Agency.id == booking.agency_id).first()
-    if agency:
-        booking.agency_name = getattr(agency, "name", None)
-        booking.agency_rating = float(getattr(agency, "rating", 0) or 0) or None
-        booking.agency_reviews_count = getattr(agency, "reviews_count", None)
-    docs = db.query(func.count(models.TripBookingDocument.id)).filter(models.TripBookingDocument.booking_id == booking.id).scalar()
-    booking.documents_count = int(docs or 0)
-    pending = (
-        db.query(func.count(models.TripBookingDocument.id))
-        .filter(models.TripBookingDocument.booking_id == booking.id)
-        .filter(models.TripBookingDocument.status != models.TripBookingDocumentStatus.APPROVED)
-        .scalar()
+def _enrich_many_bookings(db: Session, rows: List[models.TripBooking]) -> None:
+    """Populate the derived summary fields on every booking in ``rows``.
+
+    Uses a constant number of batched queries (``IN`` lookups and grouped counts)
+    independent of the number of bookings, instead of one set of queries per row.
+    Field values and which attributes are set are identical to the previous
+    per-booking implementation.
+    """
+    if not rows:
+        return
+
+    booking_ids = [b.id for b in rows]
+    request_ids = [b.trip_request_id for b in rows if b.trip_request_id is not None]
+    offer_ids = [b.trip_offer_id for b in rows if b.trip_offer_id is not None]
+    agency_ids = [b.agency_id for b in rows if b.agency_id is not None]
+
+    requests_by_id = {}
+    if request_ids:
+        requests_by_id = {
+            r.id: r
+            for r in db.query(models.TripRequest).filter(models.TripRequest.id.in_(request_ids)).all()
+        }
+    offers_by_id = {}
+    if offer_ids:
+        offers_by_id = {
+            o.id: o
+            for o in db.query(models.TripOffer).filter(models.TripOffer.id.in_(offer_ids)).all()
+        }
+    agencies_by_id = {}
+    if agency_ids:
+        agencies_by_id = {
+            a.id: a
+            for a in db.query(models.Agency).filter(models.Agency.id.in_(agency_ids)).all()
+        }
+
+    document_counts = dict(
+        db.query(models.TripBookingDocument.booking_id, func.count(models.TripBookingDocument.id))
+        .filter(models.TripBookingDocument.booking_id.in_(booking_ids))
+        .group_by(models.TripBookingDocument.booking_id)
+        .all()
     )
-    booking.pending_documents_count = int(pending or 0)
-    pcount = db.query(func.count(models.TripBookingPaymentRecord.id)).filter(models.TripBookingPaymentRecord.booking_id == booking.id).scalar()
-    booking.payments_count = int(pcount or 0)
-    ct = db.query(func.count(models.TripBookingChecklistItem.id)).filter(models.TripBookingChecklistItem.booking_id == booking.id).scalar()
-    cc = db.query(func.count(models.TripBookingChecklistItem.id)).filter(models.TripBookingChecklistItem.booking_id == booking.id, models.TripBookingChecklistItem.is_completed.is_(True)).scalar()
-    booking.checklist_total = int(ct or 0)
-    booking.checklist_completed = int(cc or 0)
-    rv = db.query(models.TripBookingReview).filter(models.TripBookingReview.booking_id == booking.id, models.TripBookingReview.is_hidden.is_(False)).first()
-    booking.review_submitted = rv is not None
-    offer_dict = _offer_to_snapshot_dict(offer) if offer else None
-    booking.offer_accepted = offer_dict
-    booking.agreement = {
-        "booking_id": booking.id,
-        "booking_code": booking.booking_code,
-        "destination": booking.destination,
-        "start_date": booking.start_date,
-        "end_date": booking.end_date,
-        "duration": booking.duration,
-        "total_price": booking.total_price,
-        "currency": booking.currency,
+    pending_document_counts = dict(
+        db.query(models.TripBookingDocument.booking_id, func.count(models.TripBookingDocument.id))
+        .filter(models.TripBookingDocument.booking_id.in_(booking_ids))
+        .filter(models.TripBookingDocument.status != models.TripBookingDocumentStatus.APPROVED)
+        .group_by(models.TripBookingDocument.booking_id)
+        .all()
+    )
+    payment_counts = dict(
+        db.query(models.TripBookingPaymentRecord.booking_id, func.count(models.TripBookingPaymentRecord.id))
+        .filter(models.TripBookingPaymentRecord.booking_id.in_(booking_ids))
+        .group_by(models.TripBookingPaymentRecord.booking_id)
+        .all()
+    )
+    checklist_totals = dict(
+        db.query(models.TripBookingChecklistItem.booking_id, func.count(models.TripBookingChecklistItem.id))
+        .filter(models.TripBookingChecklistItem.booking_id.in_(booking_ids))
+        .group_by(models.TripBookingChecklistItem.booking_id)
+        .all()
+    )
+    checklist_completed = dict(
+        db.query(models.TripBookingChecklistItem.booking_id, func.count(models.TripBookingChecklistItem.id))
+        .filter(models.TripBookingChecklistItem.booking_id.in_(booking_ids))
+        .filter(models.TripBookingChecklistItem.is_completed.is_(True))
+        .group_by(models.TripBookingChecklistItem.booking_id)
+        .all()
+    )
+    reviewed_booking_ids = {
+        row[0]
+        for row in db.query(models.TripBookingReview.booking_id)
+        .filter(models.TripBookingReview.booking_id.in_(booking_ids))
+        .filter(models.TripBookingReview.is_hidden.is_(False))
+        .all()
     }
+
+    for booking in rows:
+        req = requests_by_id.get(booking.trip_request_id)
+        if req:
+            booking.request_code = getattr(req, "request_code", None)
+            booking.destination = getattr(req, "destination", None)
+            booking.start_date = getattr(req, "start_date", None)
+            booking.end_date = getattr(req, "end_date", None)
+            booking.duration = getattr(req, "duration", None)
+        offer = offers_by_id.get(booking.trip_offer_id)
+        if offer:
+            booking.total_price = _effective_offer_price(offer)
+            booking.currency = _normalize_currency(getattr(offer, "currency", None))
+        agency = agencies_by_id.get(booking.agency_id)
+        if agency:
+            booking.agency_name = getattr(agency, "name", None)
+            booking.agency_rating = float(getattr(agency, "rating", 0) or 0) or None
+            booking.agency_reviews_count = getattr(agency, "reviews_count", None)
+        booking.documents_count = int(document_counts.get(booking.id, 0) or 0)
+        booking.pending_documents_count = int(pending_document_counts.get(booking.id, 0) or 0)
+        booking.payments_count = int(payment_counts.get(booking.id, 0) or 0)
+        booking.checklist_total = int(checklist_totals.get(booking.id, 0) or 0)
+        booking.checklist_completed = int(checklist_completed.get(booking.id, 0) or 0)
+        booking.review_submitted = booking.id in reviewed_booking_ids
+        offer_dict = _offer_to_snapshot_dict(offer) if offer else None
+        booking.offer_accepted = offer_dict
+        booking.agreement = {
+            "booking_id": booking.id,
+            "booking_code": booking.booking_code,
+            "destination": booking.destination,
+            "start_date": booking.start_date,
+            "end_date": booking.end_date,
+            "duration": booking.duration,
+            "total_price": booking.total_price,
+            "currency": booking.currency,
+        }
+
+
+def _enrich_booking_summary(db: Session, booking: models.TripBooking) -> None:
+    _enrich_many_bookings(db, [booking])
 
 
 def _require_user_owns_request(user: models.User, row: models.TripRequest) -> None:
@@ -2263,8 +2331,7 @@ def list_my_trip_bookings(
         q = q.filter(models.TripBooking.status == status)
     q = q.order_by(models.TripBooking.created_at.desc())
     rows = q.limit(500).all()
-    for b in rows:
-        _enrich_booking_summary(db, b)
+    _enrich_many_bookings(db, rows)
     db.commit()
     return rows
 
@@ -3028,7 +3095,6 @@ def admin_list_trip_bookings(
     __: dict = Depends(require_roles("admin")),
 ):
     rows = db.query(models.TripBooking).order_by(models.TripBooking.created_at.desc()).limit(500).all()
-    for b in rows:
-        _enrich_booking_summary(db, b)
+    _enrich_many_bookings(db, rows)
     db.commit()
     return rows

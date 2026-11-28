@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, s
 from fastapi.security import OAuth2PasswordBearer
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import case, func, or_
 from typing import List, Optional
 from datetime import datetime, timezone, date, timedelta
 from pathlib import Path
@@ -550,6 +550,16 @@ def delete_agency(
     db.commit()
     return {"message": "deleted"}
 
+def _agency_package_count(db: Session, agency_id: int) -> int:
+    """Count an agency's packages in SQL without loading the relationship."""
+    return int(
+        db.query(func.count(models.Package.id))
+        .filter(models.Package.agency_id == agency_id)
+        .scalar()
+        or 0
+    )
+
+
 @router.get("/{agency_id}/stats")
 def get_agency_stats(
     agency_id: int,
@@ -560,18 +570,29 @@ def get_agency_stats(
     agency = db.query(models.Agency).filter(models.Agency.id == agency_id).first()
     if not agency:
         raise HTTPException(status_code=404, detail="Agency not found")
-    
-    # Calculate stats
-    package_ids = [p.id for p in agency.packages]
-    bookings = db.query(models.Booking).filter(models.Booking.package_id.in_(package_ids)).all()
-    
-    total_revenue = sum(b.total_price for b in bookings if b.total_price)
-    active_bookings = len([b for b in bookings if b.status != "cancelled"])
-    
+
+    # Aggregate in SQL: one package COUNT plus one Booking aggregate query.
+    # ``active`` mirrors the previous case-sensitive ``status != "cancelled"`` check
+    # where a NULL status counted as active, hence the explicit IS NULL branch.
+    total_packages = _agency_package_count(db, agency_id)
+    active_filter = or_(
+        models.Booking.status.is_(None),
+        models.Booking.status != models.BookingStatus.CANCELLED.value,
+    )
+    active_bookings, total_revenue = (
+        db.query(
+            func.count(case((active_filter, 1), else_=None)),
+            func.coalesce(func.sum(models.Booking.total_price), 0.0),
+        )
+        .join(models.Package, models.Booking.package_id == models.Package.id)
+        .filter(models.Package.agency_id == agency_id)
+        .one()
+    )
+
     return {
-        "total_packages": len(agency.packages),
-        "active_bookings": active_bookings,
-        "total_revenue": total_revenue
+        "total_packages": total_packages,
+        "active_bookings": int(active_bookings or 0),
+        "total_revenue": float(total_revenue or 0.0),
     }
 
 @router.get("/{agency_id}/availability", response_model=List[schemas.AgencyAvailability])
@@ -692,20 +713,52 @@ def get_analytics(
     agency = db.query(models.Agency).filter(models.Agency.id == agency_id).first()
     if not agency:
         raise HTTPException(status_code=404, detail="Agency not found")
-    package_ids = [p.id for p in agency.packages]
-    bookings = db.query(models.Booking).filter(models.Booking.package_id.in_(package_ids)).all() if package_ids else []
+    # Count packages in SQL instead of loading the relationship; the empty-package
+    # guard below preserves the previous behaviour of skipping the Booking query.
+    total_packages = _agency_package_count(db, agency_id)
 
     counts = {s.value: 0 for s in models.BookingStatus}
     revenue_total = 0.0
-    for b in bookings:
-        status_val = (b.status or "").lower()
-        counts[status_val] = counts.get(status_val, 0) + 1
-        if status_val in (models.BookingStatus.CONFIRMED.value, models.BookingStatus.COMPLETED.value, models.BookingStatus.IN_PROGRESS.value):
-            revenue_total += float(b.offered_total_price if b.offered_total_price is not None else (b.total_price or 0))
+    bookings_total = 0
+    if total_packages:
+        # Group by the normalized status in SQL. Unknown statuses form their own
+        # group (still counted in ``bookings_total``) but are never surfaced as
+        # response fields. Revenue uses only the three revenue-bearing statuses and
+        # COALESCE(offered_total_price, COALESCE(total_price, 0)) so a non-NULL
+        # offered price of zero stays zero.
+        status_key = func.lower(func.coalesce(models.Booking.status, ""))
+        revenue_statuses = (
+            models.BookingStatus.CONFIRMED.value,
+            models.BookingStatus.COMPLETED.value,
+            models.BookingStatus.IN_PROGRESS.value,
+        )
+        revenue_value = func.coalesce(
+            models.Booking.offered_total_price,
+            func.coalesce(models.Booking.total_price, 0),
+        )
+        rows = (
+            db.query(
+                status_key.label("status_key"),
+                func.count(models.Booking.id).label("cnt"),
+                func.coalesce(
+                    func.sum(case((status_key.in_(revenue_statuses), revenue_value), else_=0)),
+                    0,
+                ).label("revenue"),
+            )
+            .join(models.Package, models.Booking.package_id == models.Package.id)
+            .filter(models.Package.agency_id == agency_id)
+            .group_by(status_key)
+            .all()
+        )
+        for r in rows:
+            count = int(r.cnt or 0)
+            counts[r.status_key] = counts.get(r.status_key, 0) + count
+            bookings_total += count
+            revenue_total += float(r.revenue or 0)
 
     return schemas.AgencyAnalytics(
-        total_packages=len(agency.packages),
-        bookings_total=len(bookings),
+        total_packages=total_packages,
+        bookings_total=bookings_total,
         bookings_pending=counts.get(models.BookingStatus.PENDING.value, 0),
         bookings_payment_pending=counts.get(models.BookingStatus.PAYMENT_PENDING.value, 0),
         bookings_confirmed=counts.get(models.BookingStatus.CONFIRMED.value, 0),

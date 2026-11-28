@@ -999,8 +999,15 @@ def list_my_trip_requests(
     db.flush()
     _enrich_many_requests(db, rows)
     db.commit()
-    for row in rows:
-        db.refresh(row)
+    if rows:
+        # Refresh the committed rows in a single query instead of one SELECT per
+        # row. ``populate_existing()`` rewrites the identity-mapped instances in
+        # ``rows`` in place, so the returned values still reflect what was just
+        # committed without a per-row ``db.refresh()``.
+        ids = [row.id for row in rows]
+        db.query(models.TripRequest).filter(
+            models.TripRequest.id.in_(ids)
+        ).populate_existing().all()
     return rows
 
 

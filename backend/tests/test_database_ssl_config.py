@@ -46,6 +46,7 @@ _PINNED_KEYS = (
     "DATABASE_URL",
     "DATABASE_SSLMODE",
     "DATABASE_SSLROOTCERT",
+    "DATABASE_CONNECT_TIMEOUT",
 )
 
 
@@ -148,12 +149,16 @@ class DatabaseSslImportTests(unittest.TestCase):
     def test_development_import_defaults_to_prefer(self):
         result = run_probe()
         self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(probe_args(result), {"sslmode": "prefer"})
+        self.assertEqual(
+            probe_args(result), {"sslmode": "prefer", "connect_timeout": 5}
+        )
 
     def test_production_import_defaults_to_require(self):
         result = run_probe({"TOURPIE_ENV": "production"})
         self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertEqual(probe_args(result), {"sslmode": "require"})
+        self.assertEqual(
+            probe_args(result), {"sslmode": "require", "connect_timeout": 5}
+        )
 
     def test_explicit_sslmode_overrides_environment_default(self):
         result = run_probe({"DATABASE_SSLMODE": "verify-full"})

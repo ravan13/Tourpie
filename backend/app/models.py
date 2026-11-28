@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, ForeignKey, Date, DateTime, Text, Enum, Boolean, UniqueConstraint, Numeric
+from sqlalchemy import Column, Integer, String, Float, ForeignKey, Date, DateTime, Text, Enum, Boolean, Index, UniqueConstraint, Numeric
 from sqlalchemy.orm import relationship
 from .database import Base
 import datetime
@@ -46,7 +46,7 @@ class NotificationType(str, enum.Enum):
 class User(Base):
     __tablename__ = "users"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     email = Column(String, unique=True, index=True, nullable=False)
     hashed_password = Column(String, nullable=False)
     full_name = Column(String)
@@ -114,7 +114,7 @@ class User(Base):
 class UserSession(Base):
     __tablename__ = "user_sessions"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     session_id = Column(String, unique=True, index=True, nullable=False)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     auth_provider = Column(String, nullable=True)
@@ -131,7 +131,7 @@ class UserSession(Base):
 class Agency(Base):
     __tablename__ = "agencies"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     name = Column(String, unique=True, index=True, nullable=False)
     description = Column(Text)
     website = Column(String)
@@ -156,7 +156,7 @@ class Agency(Base):
 class AgencyApplication(Base):
     __tablename__ = "agency_applications"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     agency_id = Column(Integer, ForeignKey("agencies.id"), nullable=True)
 
@@ -185,7 +185,7 @@ class AgencyApplication(Base):
 class Package(Base):
     __tablename__ = "packages"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     title = Column(String, index=True, nullable=False)
     description = Column(Text)
     price = Column(Float, nullable=False, index=True)
@@ -220,7 +220,7 @@ class Package(Base):
 class PackageStatusLog(Base):
     __tablename__ = "package_status_logs"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     package_id = Column(Integer, ForeignKey("packages.id"), nullable=False, index=True)
     old_status = Column(String, nullable=True)
     new_status = Column(String, nullable=False)
@@ -234,7 +234,7 @@ class PackageStatusLog(Base):
 class CommunityPost(Base):
     __tablename__ = "community_posts"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     title = Column(String, nullable=False)
     body = Column(Text, nullable=False)
@@ -262,7 +262,7 @@ class CommunityPost(Base):
 class CommunityComment(Base):
     __tablename__ = "community_comments"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     post_id = Column(Integer, ForeignKey("community_posts.id"), nullable=False, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     body = Column(Text, nullable=False)
@@ -280,8 +280,9 @@ class CommunityComment(Base):
 
 class CommunityPostLike(Base):
     __tablename__ = "community_post_likes"
+    __table_args__ = (Index("uq_community_post_likes_post_user", "post_id", "user_id", unique=True),)
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     post_id = Column(Integer, ForeignKey("community_posts.id"), nullable=False, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
@@ -290,8 +291,9 @@ class CommunityPostLike(Base):
 
 class CommunityPostBookmark(Base):
     __tablename__ = "community_post_bookmarks"
+    __table_args__ = (Index("uq_community_post_bookmarks_post_user", "post_id", "user_id", unique=True),)
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     post_id = Column(Integer, ForeignKey("community_posts.id"), nullable=False, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
@@ -301,7 +303,7 @@ class CommunityPostBookmark(Base):
 class BlogArticle(Base):
     __tablename__ = "blog_articles"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     slug = Column(String, unique=True, index=True, nullable=False)
     title = Column(String, nullable=False)
     excerpt = Column(Text, nullable=False)
@@ -319,7 +321,7 @@ class BlogArticle(Base):
 class NewsletterSubscriber(Base):
     __tablename__ = "newsletter_subscribers"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     email = Column(String, unique=True, index=True, nullable=False)
     language = Column(String, nullable=True)
     created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
@@ -327,7 +329,7 @@ class NewsletterSubscriber(Base):
 class ModerationLog(Base):
     __tablename__ = "moderation_logs"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     entity_type = Column(String, index=True, nullable=False)
     entity_id = Column(Integer, index=True, nullable=False)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
@@ -346,7 +348,7 @@ class ModerationLog(Base):
 class Booking(Base):
     __tablename__ = "bookings"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"))
     package_id = Column(Integer, ForeignKey("packages.id"))
     booking_date = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
@@ -372,7 +374,7 @@ class Booking(Base):
 class Review(Base):
     __tablename__ = "reviews"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"))
     package_id = Column(Integer, ForeignKey("packages.id"))
     rating = Column(Integer)
@@ -385,8 +387,9 @@ class Review(Base):
 
 class AgencyAvailability(Base):
     __tablename__ = "agency_availability"
+    __table_args__ = (Index("uq_agency_availability_agency_date", "agency_id", "date", unique=True),)
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     agency_id = Column(Integer, ForeignKey("agencies.id"), index=True, nullable=False)
     date = Column(Date, index=True, nullable=False)
     is_blocked = Column(Boolean, default=False)
@@ -398,8 +401,9 @@ class AgencyAvailability(Base):
 
 class AgencyTeamMember(Base):
     __tablename__ = "agency_team_members"
+    __table_args__ = (Index("uq_agency_team_members_agency_email", "agency_id", "email", unique=True),)
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     agency_id = Column(Integer, ForeignKey("agencies.id"), index=True, nullable=False)
     email = Column(String, index=True, nullable=False)
     full_name = Column(String, nullable=True)
@@ -410,8 +414,9 @@ class AgencyTeamMember(Base):
 
 class Favorite(Base):
     __tablename__ = "favorites"
+    __table_args__ = (Index("uq_favorites_user_package", "user_id", "package_id", unique=True),)
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     package_id = Column(Integer, ForeignKey("packages.id"), nullable=False, index=True)
     created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
@@ -422,7 +427,7 @@ class Favorite(Base):
 class Conversation(Base):
     __tablename__ = "conversations"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     agency_id = Column(Integer, ForeignKey("agencies.id"), nullable=False, index=True)
     package_id = Column(Integer, ForeignKey("packages.id"), nullable=True, index=True)
@@ -437,7 +442,7 @@ class Conversation(Base):
 class Message(Base):
     __tablename__ = "messages"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     conversation_id = Column(Integer, ForeignKey("conversations.id"), nullable=False, index=True)
     sender_role = Column(Enum(MessageSenderRole), nullable=False)
     sender_user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
@@ -450,7 +455,7 @@ class Message(Base):
 class Notification(Base):
     __tablename__ = "notifications"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     type = Column(Enum(NotificationType), default=NotificationType.SYSTEM)
     title = Column(String, nullable=False)
@@ -464,7 +469,7 @@ class Notification(Base):
 class AuthDeliveryLog(Base):
     __tablename__ = "auth_delivery_logs"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
     channel = Column(String, nullable=False, index=True)
     purpose = Column(String, nullable=False, index=True)
@@ -524,7 +529,7 @@ class TripPriceDifferenceReason(str, enum.Enum):
 class TripRequest(Base):
     __tablename__ = "trip_requests"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     request_code = Column(String, unique=True, index=True, nullable=False)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
 
@@ -591,7 +596,7 @@ class TripRequestAgencyMatch(Base):
     __tablename__ = "trip_request_agency_matches"
     __table_args__ = (UniqueConstraint("trip_request_id", "agency_id", name="uq_trip_request_agency_match"),)
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     trip_request_id = Column(Integer, ForeignKey("trip_requests.id"), nullable=False, index=True)
     agency_id = Column(Integer, ForeignKey("agencies.id"), nullable=False, index=True)
     status = Column(String, default="pending", index=True)
@@ -607,7 +612,7 @@ class TripOffer(Base):
     __tablename__ = "trip_offers"
     __table_args__ = (UniqueConstraint("trip_request_id", "agency_id", name="uq_trip_offer_request_agency"),)
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     trip_request_id = Column(Integer, ForeignKey("trip_requests.id"), nullable=False, index=True)
     agency_id = Column(Integer, ForeignKey("agencies.id"), nullable=False, index=True)
     created_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
@@ -708,7 +713,7 @@ class TripBookingPaymentStatus(str, enum.Enum):
 class TripBooking(Base):
     __tablename__ = "trip_bookings"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_code = Column(String, index=True, unique=True)
     trip_request_id = Column(Integer, ForeignKey("trip_requests.id"), nullable=False, index=True)
     trip_offer_id = Column(Integer, ForeignKey("trip_offers.id"), nullable=False, unique=True, index=True)
@@ -743,7 +748,7 @@ class TripBooking(Base):
 class TripBookingTimelineEvent(Base):
     __tablename__ = "trip_booking_timeline_events"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("trip_bookings.id"), nullable=False, index=True)
     event_type = Column(String, nullable=False, index=True)
     actor_role = Column(String, nullable=True)
@@ -758,7 +763,7 @@ class TripBookingTimelineEvent(Base):
 class TripBookingDocument(Base):
     __tablename__ = "trip_booking_documents"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("trip_bookings.id"), nullable=False, index=True)
     uploader_user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     document_type = Column(Enum(TripBookingDocumentType, native_enum=False), default=TripBookingDocumentType.OTHER, index=True)
@@ -777,7 +782,7 @@ class TripBookingDocument(Base):
 class TripBookingPaymentRecord(Base):
     __tablename__ = "trip_booking_payments"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("trip_bookings.id"), nullable=False, index=True)
     status = Column(Enum(TripBookingPaymentStatus, native_enum=False), default=TripBookingPaymentStatus.WAITING, index=True)
     payment_method = Column(String, nullable=True)
@@ -800,7 +805,7 @@ class TripBookingPaymentRecord(Base):
 class TripBookingChecklistItem(Base):
     __tablename__ = "trip_booking_checklist_items"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("trip_bookings.id"), nullable=False, index=True)
     label = Column(String, nullable=False)
     is_completed = Column(Boolean, default=False, index=True)
@@ -817,7 +822,7 @@ class TripBookingChecklistItem(Base):
 class TripBookingMessage(Base):
     __tablename__ = "trip_booking_messages"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("trip_bookings.id"), nullable=False, index=True)
     sender_role = Column(Enum(MessageSenderRole), nullable=False)
     sender_user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
@@ -833,7 +838,7 @@ class TripBookingMessage(Base):
 class TripBookingReview(Base):
     __tablename__ = "trip_booking_reviews"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     booking_id = Column(Integer, ForeignKey("trip_bookings.id"), nullable=False, unique=True, index=True)
     trip_request_id = Column(Integer, ForeignKey("trip_requests.id"), nullable=False, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
@@ -854,7 +859,7 @@ class TripBookingReview(Base):
 class TripOfferMessage(Base):
     __tablename__ = "trip_offer_messages"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     trip_request_id = Column(Integer, ForeignKey("trip_requests.id"), nullable=False, index=True)
     trip_offer_id = Column(Integer, ForeignKey("trip_offers.id"), nullable=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
@@ -872,7 +877,7 @@ class TripOfferMessage(Base):
 class TripOfferNotification(Base):
     __tablename__ = "trip_offer_notifications"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     recipient_user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     trip_request_id = Column(Integer, ForeignKey("trip_requests.id"), nullable=True, index=True)
     trip_offer_id = Column(Integer, ForeignKey("trip_offers.id"), nullable=True, index=True)
@@ -891,9 +896,9 @@ class OfferComparison(Base):
     __tablename__ = "offer_comparisons"
     __table_args__ = (UniqueConstraint("trip_offer_id", name="uq_offer_comparison_offer"),)
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     trip_request_id = Column(Integer, ForeignKey("trip_requests.id"), nullable=False, index=True)
-    trip_offer_id = Column(Integer, ForeignKey("trip_offers.id"), nullable=False, unique=True, index=True)
+    trip_offer_id = Column(Integer, ForeignKey("trip_offers.id"), nullable=False)
     ideal_budget = Column(Float, nullable=False)
     max_budget = Column(Float, nullable=True)
     offer_price = Column(Float, nullable=False)

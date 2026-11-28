@@ -307,6 +307,8 @@ def search_packages(
     return_date: Optional[str] = None,
     flexible_days: Optional[int] = None,
     sort_by: Optional[str] = "best_value", # cheapest, best_value, popular
+    skip: Optional[int] = None,
+    limit: Optional[int] = None,
     db: Session = Depends(database.get_db)
 ):
     _apply_lifecycle_updates(db)
@@ -454,6 +456,22 @@ def search_packages(
                 .all()
             )
         packages.sort(key=lambda x: int(review_counts.get(x.id, 0) or 0), reverse=True)
+
+    # Optional pagination. Applied in Python (never SQL LIMIT/OFFSET) after all
+    # SQL filters, Python price/date filtering and sorting so the sliced window
+    # preserves the exact existing ordering. When both params are omitted the
+    # result is unchanged (the five frontend callers get the full set).
+    if skip is not None or limit is not None:
+        start = int(skip) if skip is not None else 0
+        if start < 0:
+            start = 0
+        end = None
+        if limit is not None:
+            end = int(limit)
+            if end < 0:
+                end = 0
+            end = start + end
+        packages = packages[start:end]
 
     return [format_package(pkg) for pkg in packages]
 

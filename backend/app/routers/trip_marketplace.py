@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
+from sqlalchemy.orm.attributes import set_committed_value
 
 from .. import database, models, schemas
 from ..deps import get_current_user, require_roles
@@ -2313,27 +2314,41 @@ def _agreement_from_booking(db: Session, booking: models.TripBooking) -> schemas
     )
 
 
-def _enrich_one_document(db: Session, doc: models.TripBookingDocument) -> None:
-    up = db.query(models.User).filter(models.User.id == doc.uploader_user_id).first()
-    doc.uploader_display_name = _actor_name(up)
+def _load_user_display_names(db: Session, user_ids) -> dict:
+    """Resolve ``user_id -> display name`` for a whole response in one ``IN`` query.
+
+    Callers collect the distinct user ids their response references and load the
+    names once; the enrichment helpers below then apply the preloaded mapping with
+    no per-row query. Deleted or missing users are simply absent from the mapping,
+    so the display-name fallback matches the previous per-row ``_actor_name`` result
+    (``None``).
+    """
+    ids = {int(uid) for uid in user_ids if uid is not None}
+    if not ids:
+        return {}
+    return {
+        u.id: _actor_name(u)
+        for u in db.query(models.User).filter(models.User.id.in_(ids)).all()
+    }
 
 
-def _enrich_one_timeline_event(db: Session, ev: models.TripBookingTimelineEvent) -> None:
+def _enrich_one_document(doc: models.TripBookingDocument, names: dict) -> None:
+    doc.uploader_display_name = names.get(doc.uploader_user_id)
+
+
+def _enrich_one_timeline_event(ev: models.TripBookingTimelineEvent, names: dict) -> None:
     if getattr(ev, "actor_user_id", None):
-        u = db.query(models.User).filter(models.User.id == ev.actor_user_id).first()
-        ev.actor_display_name = _actor_name(u)
+        ev.actor_display_name = names.get(ev.actor_user_id)
     else:
         ev.actor_display_name = None
 
 
-def _enrich_one_message(db: Session, m: models.TripBookingMessage) -> None:
-    u = db.query(models.User).filter(models.User.id == m.sender_user_id).first()
-    m.sender_display_name = _actor_name(u)
+def _enrich_one_message(m: models.TripBookingMessage, names: dict) -> None:
+    m.sender_display_name = names.get(m.sender_user_id)
 
 
-def _enrich_one_review(db: Session, r: models.TripBookingReview) -> None:
-    u = db.query(models.User).filter(models.User.id == r.user_id).first()
-    r.user_display_name = _actor_name(u)
+def _enrich_one_review(r: models.TripBookingReview, names: dict) -> None:
+    r.user_display_name = names.get(r.user_id)
 
 
 @router.get("/trip-bookings/me", response_model=List[schemas.TripBooking])
@@ -2415,8 +2430,6 @@ def get_trip_booking_workspace(
         .order_by(models.TripBookingTimelineEvent.created_at.asc())
         .all()
     )
-    for ev in timeline:
-        _enrich_one_timeline_event(db, ev)
 
     documents = (
         db.query(models.TripBookingDocument)
@@ -2424,8 +2437,6 @@ def get_trip_booking_workspace(
         .order_by(models.TripBookingDocument.created_at.desc())
         .all()
     )
-    for d in documents:
-        _enrich_one_document(db, d)
 
     payments = (
         db.query(models.TripBookingPaymentRecord)
@@ -2455,8 +2466,6 @@ def get_trip_booking_workspace(
             ):
                 m.is_read = True
                 db.add(m)
-    for m in messages:
-        _enrich_one_message(db, m)
 
     review = (
         db.query(models.TripBookingReview)
@@ -2464,8 +2473,21 @@ def get_trip_booking_workspace(
         .filter(models.TripBookingReview.is_hidden.is_(False))
         .first()
     )
+
+    actor_ids = [ev.actor_user_id for ev in timeline]
+    actor_ids += [d.uploader_user_id for d in documents]
+    actor_ids += [m.sender_user_id for m in messages]
     if review:
-        _enrich_one_review(db, review)
+        actor_ids.append(review.user_id)
+    names = _load_user_display_names(db, actor_ids)
+    for ev in timeline:
+        _enrich_one_timeline_event(ev, names)
+    for d in documents:
+        _enrich_one_document(d, names)
+    for m in messages:
+        _enrich_one_message(m, names)
+    if review:
+        _enrich_one_review(review, names)
 
     agreement_snapshot_dict = None
     if booking.agreement_snapshot:
@@ -2599,8 +2621,9 @@ def list_trip_booking_documents(
         .order_by(models.TripBookingDocument.created_at.desc())
         .all()
     )
+    names = _load_user_display_names(db, [r.uploader_user_id for r in rows])
     for r in rows:
-        _enrich_one_document(db, r)
+        _enrich_one_document(r, names)
     db.commit()
     return rows
 
@@ -2648,7 +2671,7 @@ def create_trip_booking_document(
         _notify_user(db, booking.user_id, "Document Uploaded", f"New document for booking {booking.booking_code or booking.id}.", f"/dashboard/trip-bookings/{booking.id}", notif_type="document_uploaded")
     db.commit()
     db.refresh(doc)
-    _enrich_one_document(db, doc)
+    _enrich_one_document(doc, _load_user_display_names(db, [doc.uploader_user_id]))
     db.commit()
     return doc
 
@@ -2698,7 +2721,7 @@ def set_trip_booking_document_status(
     )
     db.commit()
     db.refresh(doc)
-    _enrich_one_document(db, doc)
+    _enrich_one_document(doc, _load_user_display_names(db, [getattr(doc, "uploader_user_id", None)]))
     db.commit()
     return doc
 
@@ -2945,12 +2968,18 @@ def list_trip_booking_messages(
         .order_by(models.TripBookingMessage.created_at.asc())
         .all()
     )
+    unread_inbound = [m for m in rows if m.sender_user_id != user.id and not m.is_read]
+    if unread_inbound:
+        db.query(models.TripBookingMessage).filter(
+            models.TripBookingMessage.booking_id == booking.id,
+            models.TripBookingMessage.sender_user_id != user.id,
+            models.TripBookingMessage.is_read.is_(False),
+        ).update({"is_read": True}, synchronize_session=False)
+        for m in unread_inbound:
+            set_committed_value(m, "is_read", True)
+    names = _load_user_display_names(db, [m.sender_user_id for m in rows])
     for m in rows:
-        if m.sender_user_id != user.id and not m.is_read:
-            m.is_read = True
-            db.add(m)
-    for m in rows:
-        _enrich_one_message(db, m)
+        _enrich_one_message(m, names)
     db.commit()
     return rows
 
@@ -2996,7 +3025,7 @@ def send_trip_booking_message(
         _notify_user(db, recipient_id, "New Booking Message", f"New message for booking {booking.booking_code or booking.id}.", f"/dashboard/trip-bookings/{booking.id}", notif_type="booking_message")
     db.commit()
     db.refresh(m)
-    _enrich_one_message(db, m)
+    _enrich_one_message(m, _load_user_display_names(db, [m.sender_user_id]))
     db.commit()
     return m
 
@@ -3018,7 +3047,7 @@ def get_trip_booking_review(
         .first()
     )
     if rv:
-        _enrich_one_review(db, rv)
+        _enrich_one_review(rv, _load_user_display_names(db, [rv.user_id]))
         db.commit()
     return rv
 
@@ -3076,7 +3105,7 @@ def submit_trip_booking_review(
         _notify_user(db, uid, "New Review", f"New review for booking {booking.booking_code or booking.id}.", f"/dashboard/trip-bookings/{booking.id}", notif_type="review_submitted")
     db.commit()
     db.refresh(rv)
-    _enrich_one_review(db, rv)
+    _enrich_one_review(rv, _load_user_display_names(db, [rv.user_id]))
     db.commit()
     return rv
 
@@ -3107,7 +3136,7 @@ def agency_respond_trip_booking_review(
     db.add(rv)
     db.commit()
     db.refresh(rv)
-    _enrich_one_review(db, rv)
+    _enrich_one_review(rv, _load_user_display_names(db, [rv.user_id]))
     db.commit()
     return rv
 

@@ -75,17 +75,6 @@ def _apply_lifecycle_updates(db: Session):
     if auto_archive_days < 0:
         auto_archive_days = 0
 
-    now = _now_utc()
-    backfilled_status = db.query(models.Package).filter(models.Package.status.is_(None)).update(
-        {models.Package.status: "active"}, synchronize_session=False
-    )
-    backfilled_created = db.query(models.Package).filter(models.Package.created_at.is_(None)).update(
-        {models.Package.created_at: now}, synchronize_session=False
-    )
-    backfilled_updated = db.query(models.Package).filter(models.Package.updated_at.is_(None)).update(
-        {models.Package.updated_at: now}, synchronize_session=False
-    )
-
     expiring = (
         db.query(models.Package)
         .filter(models.Package.end_date.isnot(None))
@@ -93,7 +82,7 @@ def _apply_lifecycle_updates(db: Session):
         .filter(or_(models.Package.status.is_(None), models.Package.status.notin_(["expired", "archived"])))
         .all()
     )
-    changed = any(int(x or 0) > 0 for x in [backfilled_status, backfilled_created, backfilled_updated])
+    changed = False
     for p in expiring:
         old = _normalize_status(getattr(p, "status", None))
         if old != "expired" and old != "archived":

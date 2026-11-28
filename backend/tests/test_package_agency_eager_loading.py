@@ -62,8 +62,8 @@ class _StatementCounter:
         event.remove(self._engine, "before_cursor_execute", self._handler)
 
 
-# 3 lifecycle UPDATEs + 2 lifecycle scans + 1 main SELECT.
-FIXED_QUERIES = 6
+# 2 lifecycle scans + 1 main SELECT (the NULL back-fills moved to a migration).
+FIXED_QUERIES = 3
 
 
 class _Base(unittest.TestCase):

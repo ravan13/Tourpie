@@ -261,6 +261,7 @@ def get_packages(skip: int = 0, limit: int = 100, db: Session = Depends(database
     today = _today_utc()
     packages = (
         db.query(models.Package)
+        .options(joinedload(models.Package.agency))
         .filter(models.Package.status == "active")
         .filter(or_(models.Package.start_date.is_(None), models.Package.start_date <= today))
         .filter(or_(models.Package.end_date.is_(None), models.Package.end_date >= today))
@@ -309,7 +310,7 @@ def search_packages(
     db: Session = Depends(database.get_db)
 ):
     _apply_lifecycle_updates(db)
-    query = db.query(models.Package)
+    query = db.query(models.Package).options(joinedload(models.Package.agency))
     today = _today_utc()
     query = (
         query.filter(models.Package.status == "active")
@@ -640,7 +641,7 @@ def list_my_agency_packages(
     if role_value == "agency" and not user.agency_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency setup required")
 
-    query = db.query(models.Package)
+    query = db.query(models.Package).options(joinedload(models.Package.agency))
     if role_value == "agency":
         query = query.filter(models.Package.agency_id == user.agency_id)
     if country:

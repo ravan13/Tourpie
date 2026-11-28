@@ -71,6 +71,13 @@ class FakeResult:
     def join(self, *args, **kwargs):
         return self
 
+    def options(self, *args, **kwargs):
+        # Compatibility with ``joinedload`` options chained by the router (F8
+        # P2). This is a no-op on the double only; eager loading is verified
+        # against a real in-memory SQLite session in
+        # ``test_package_agency_eager_loading.py``.
+        return self
+
     def filter(self, *args, **kwargs):
         self._db.filter_args[-1].append(args)
         return self

@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from typing import List, Optional
 import datetime
 import json
@@ -439,10 +439,21 @@ def search_packages(
             else _resolve_unit_price(x, resolved_currency)
         )
     elif sort_by == "popular":
-        # Popularity could be based on number of reviews or bookings
-        # For now, let's just sort by number of reviews
-        packages.sort(key=lambda x: len(x.reviews), reverse=True)
-        
+        # Count reviews for every result package in a single batched query
+        # instead of lazy-loading ``pkg.reviews`` (one SELECT per package).
+        # All reviews count, matching the previous ``len(pkg.reviews)`` behavior
+        # (hidden reviews included); packages with no reviews score zero.
+        review_counts: dict[int, int] = {}
+        if packages:
+            package_ids = [p.id for p in packages]
+            review_counts = dict(
+                db.query(models.Review.package_id, func.count(models.Review.id))
+                .filter(models.Review.package_id.in_(package_ids))
+                .group_by(models.Review.package_id)
+                .all()
+            )
+        packages.sort(key=lambda x: int(review_counts.get(x.id, 0) or 0), reverse=True)
+
     return [format_package(pkg) for pkg in packages]
 
 @router.get("/{package_id}/reviews", response_model=List[schemas.ReviewWithUser])

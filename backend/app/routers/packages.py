@@ -90,7 +90,7 @@ def _apply_lifecycle_updates(db: Session):
         db.query(models.Package)
         .filter(models.Package.end_date.isnot(None))
         .filter(models.Package.end_date < today)
-        .filter(models.Package.status != "archived")
+        .filter(or_(models.Package.status.is_(None), models.Package.status.notin_(["expired", "archived"])))
         .all()
     )
     changed = any(int(x or 0) > 0 for x in [backfilled_status, backfilled_created, backfilled_updated])

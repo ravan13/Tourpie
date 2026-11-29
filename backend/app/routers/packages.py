@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func, or_, text
+from sqlalchemy import and_, func, or_, text
 from typing import List, Optional
 import datetime
 import json
@@ -351,6 +351,116 @@ def _resolve_unit_price(pkg, currency: str | None) -> float:
             return float(_convert_amount(base_manual, base_currency, requested))
     return float(_convert_amount(base_price, base_currency, requested))
 
+
+# --- F8 P5 Strategy 1: conservative raw-price pre-filter -------------------
+#
+# ``search_packages`` resolves each package's unit price in Python
+# (``_resolve_unit_price``) and filters on ``unit * travelers``. That pass stays
+# the single source of truth. The helpers below derive *superset* bounds for the
+# raw indexed ``Package.price`` column so that SQL can prune rows before they are
+# loaded; a row is discarded only when it provably cannot pass the Python filter.
+# Manual-priced rows (whose unit price comes from the opaque ``prices`` JSON) and
+# non-finite prices are always kept.
+_PRICE_PREFILTER_EPSILON = 1e-9
+
+
+def _rate_bounds() -> tuple[float, float]:
+    """Smallest and largest positive USD rate (EUR=0.92, RUB=92.0)."""
+    rates = [r for r in USD_RATES.values() if r > 0]
+    return min(rates), max(rates)
+
+
+def _traveler_count(people, adults, children, teenagers, infants) -> int:
+    """Total traveler count used by the budget filter (always >= 1).
+
+    Mirrors the historical inline logic exactly: when any explicit passenger
+    count is supplied it takes precedence over ``people``; each part is coerced
+    with ``int`` (non-numeric -> 0) and only positives are summed.
+    """
+    parts = [adults, children, teenagers, infants]
+    if any(part is not None for part in parts):
+        total = 0
+        for part in parts:
+            if part is None:
+                continue
+            try:
+                value = int(part)
+            except Exception:
+                value = 0
+            if value > 0:
+                total += value
+        return total if total >= 1 else 1
+    count = int(people or 1)
+    return count if count >= 1 else 1
+
+
+def _price_prefilter_bounds(resolved_currency, safe_people, safe_min, safe_max):
+    """Return ``(lower, upper)`` raw-``price`` bounds, or ``None`` when unsafe.
+
+    Both sides are *supersets*: any row the Python filter accepts is guaranteed
+    to satisfy ``lower <= price <= upper`` (for whichever sides are provided), so
+    the SQL pre-filter can never drop an accepted row. ``None`` for a side means
+    that bound is not applied.
+    """
+    if safe_min is None and safe_max is None:
+        return None
+    people = float(safe_people) if safe_people and safe_people > 0 else 1.0
+    lower = None
+    upper = None
+
+    if resolved_currency:
+        rate = USD_RATES.get(resolved_currency)
+        if not rate or rate <= 0:
+            return None
+        min_rate, max_rate = _rate_bounds()
+        # unit = price * rate[requested] / rate[base_currency], where the per-row
+        # base rate lies within [min_rate, max_rate]. Hence unit*people is bounded
+        # by price * (rate/min_rate) * people ... price * (rate/max_rate) * people.
+        if safe_min is not None and safe_min > 0:
+            lower = float(safe_min) * min_rate / (rate * people)
+        if safe_max is not None:
+            upper = float(safe_max) * max_rate / (rate * people)
+    else:
+        # No usable currency: the per-row requested currency equals its own base
+        # currency, so the conversion is the identity and unit == base price.
+        if safe_min is not None and safe_min > 0:
+            lower = float(safe_min) / people
+        if safe_max is not None:
+            upper = float(safe_max) / people
+
+    if lower is None and upper is None:
+        return None
+    if lower is not None:
+        lower *= 1.0 - _PRICE_PREFILTER_EPSILON
+    if upper is not None:
+        upper *= 1.0 + _PRICE_PREFILTER_EPSILON
+    return lower, upper
+
+
+def _price_prefilter_condition(lower, upper):
+    """SQL predicate keeping every row the Python price filter could accept."""
+    price = models.Package.price
+    base = func.coalesce(price, 0.0)
+    terms = [
+        # Manual rows resolve through the opaque ``prices`` JSON -> never prune.
+        models.Package.pricing_mode == "manual",
+        # Non-finite guard: PostgreSQL float8 sorts NaN above every value, so a
+        # bare range test would wrongly prune NaN (and the bounds exclude
+        # +Infinity / -Infinity). ``price - price`` is NaN for NaN, +Infinity and
+        # -Infinity (inf - inf = NaN) but exactly 0 for finite prices, and
+        # PostgreSQL evaluates ``NaN != 0`` as true -- so this term keeps every
+        # non-finite row.
+        (price - price) != 0.0,
+    ]
+    range_terms = []
+    if lower is not None:
+        range_terms.append(base >= lower)
+    if upper is not None:
+        range_terms.append(base <= upper)
+    terms.append(and_(*range_terms))
+    return or_(*terms)
+
+
 def format_package(pkg):
     pkg.images = _coerce_string_list(getattr(pkg, "images", None))
     pkg.highlights = _coerce_string_list(getattr(pkg, "highlights", None))
@@ -495,43 +605,38 @@ def search_packages(
         query = query.filter(or_(models.Package.start_date.is_(None), models.Package.start_date <= ret))
         query = query.filter(or_(models.Package.end_date.is_(None), models.Package.end_date >= ret))
 
-    packages = query.all()
     resolved_currency = _normalize_currency(currency)
 
     effective_max = max_budget if max_budget is not None else budget
     effective_min = min_budget
+    safe_max = None
+    safe_min = None
+    safe_people = 1
     if effective_max is not None or effective_min is not None:
-        parts = [adults, children, teenagers, infants]
-        if any(p is not None for p in parts):
-            safe_people = 0
-            for p in parts:
-                if p is None:
-                    continue
-                try:
-                    v = int(p)
-                except Exception:
-                    v = 0
-                if v > 0:
-                    safe_people += v
-            if safe_people < 1:
-                safe_people = 1
-        else:
-            safe_people = int(people or 1)
-            if safe_people < 1:
-                safe_people = 1
+        safe_people = _traveler_count(people, adults, children, teenagers, infants)
         safe_max = _safe_number(effective_max) if effective_max is not None else None
         safe_min = _safe_number(effective_min) if effective_min is not None else None
-        if safe_max is not None or safe_min is not None:
-            filtered = []
-            for p in packages:
-                unit = _resolve_unit_price(p, resolved_currency)
-                total = unit * safe_people
-                if safe_min is not None and total < float(safe_min):
-                    continue
-                if safe_max is not None and total > float(safe_max):
-                    continue
-                filtered.append(p)
-            packages = filtered
+
+    # F8 P5 Strategy 1: conservative raw-price pre-filter. The bounds returned by
+    # ``_price_prefilter_bounds`` are proven supersets of the Python price filter
+    # below, so this can only prune rows the authoritative Python pass would drop.
+    bounds = _price_prefilter_bounds(resolved_currency, safe_people, safe_min, safe_max)
+    if bounds is not None:
+        query = query.filter(_price_prefilter_condition(*bounds))
+
+    packages = query.all()
+
+    if safe_max is not None or safe_min is not None:
+        filtered = []
+        for p in packages:
+            unit = _resolve_unit_price(p, resolved_currency)
+            total = unit * safe_people
+            if safe_min is not None and total < float(safe_min):
+                continue
+            if safe_max is not None and total > float(safe_max):
+                continue
+            filtered.append(p)
+        packages = filtered
 
     # Sorting logic
     if sort_by == "cheapest":

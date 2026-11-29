@@ -118,6 +118,10 @@ class _Base(unittest.TestCase):
 
     def _run(self):
         self.counter.reset()
+        # Clear the process-local throttle timestamp so the pass actually runs
+        # here; without it, only the first test in the process would execute the
+        # lifecycle body (C7 Stage 2 Layer A).
+        packages_router._reset_lifecycle_throttle()
         packages_router._apply_lifecycle_updates(self.db)
 
     def _expiry_statements(self):

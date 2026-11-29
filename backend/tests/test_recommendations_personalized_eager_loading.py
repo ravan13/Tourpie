@@ -35,15 +35,17 @@ from sqlalchemy.pool import StaticPool  # noqa: E402
 
 from app import models, schemas  # noqa: E402
 from app.database import Base  # noqa: E402
-from app.routers import recommendations  # noqa: E402
+from app.routers import recommendations, packages as packages_router  # noqa: E402
 from app.routers.packages import _today_utc  # noqa: E402
 
 # 2 lifecycle scans + 1 bookings JOIN + 1 candidate SELECT (the NULL back-fills
 # moved to the ``0005_package_null_backfills`` migration).
 FIXED_QUERIES = 4
-# Empty/zero-booking path: personalized lifecycle (2) + bookings (1)
-# + trending lifecycle (2) + trending SELECT (1) = 6 when trending fills the limit.
-TRENDING_FALLBACK_QUERIES = 6
+# Empty/zero-booking path: the personalized call runs the lifecycle pass once
+# (2 scans); the trending fallback's own lifecycle pass is then suppressed by the
+# default 300s process-local throttle (C7 Stage 2 Layer A), so no second pair of
+# scans is emitted: 2 lifecycle + 1 bookings + 1 trending SELECT = 4.
+TRENDING_FALLBACK_QUERIES = 4
 # A lazy many-to-one load of ``Booking.package`` renders exactly:
 #   SELECT ... FROM packages WHERE packages.id = ?
 # (the fragment is only matched against SELECT statements).
@@ -200,6 +202,12 @@ class _Base(unittest.TestCase):
     # --- driving ---------------------------------------------------------
     def _run(self, user_id, limit=5):
         self.counter.reset()
+        # Start each request from a clean throttle state so the lifecycle pass
+        # runs exactly once at the top of the request; the trending fallback's
+        # nested pass is then suppressed by the default 300s process-local
+        # interval (C7 Stage 2 Layer A). This keeps the counts deterministic
+        # regardless of what ran earlier in the process.
+        packages_router._reset_lifecycle_throttle()
         result = recommendations.get_personalized_recommendations(
             user_id=None,
             limit=limit,

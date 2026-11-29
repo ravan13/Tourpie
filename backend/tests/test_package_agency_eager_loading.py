@@ -139,6 +139,9 @@ class _Base(unittest.TestCase):
 
     def _run(self, fn):
         self.counter.reset()
+        # Force the lifecycle pass to run on every call so the fixed query count
+        # stays valid under the C7 Stage 2 process-local throttle.
+        packages_router._reset_lifecycle_throttle()
         items = fn()
         return items, self.counter.count()
 

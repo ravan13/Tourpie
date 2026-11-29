@@ -157,6 +157,9 @@ def compiled_filters(db, query_index):
 
 
 def search(db, sort_by):
+    # Force the lifecycle pass to run so its two scans consume the queued fake
+    # results under the C7 Stage 2 process-local throttle.
+    packages_router._reset_lifecycle_throttle()
     return packages_router.search_packages(sort_by=sort_by, db=db)
 
 

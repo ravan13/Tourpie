@@ -1,11 +1,13 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session, joinedload
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, text
 from typing import List, Optional
 import datetime
 import json
 import os
 import re
+import threading
+import time
 from .. import models, schemas, database
 from ..deps import get_current_user, get_optional_user
 
@@ -65,7 +67,60 @@ def _log_status_change(
         )
     )
 
-def _apply_lifecycle_updates(db: Session):
+DEFAULT_LIFECYCLE_THROTTLE_SECONDS = 300.0
+
+# Process-local throttle state for ``_apply_lifecycle_updates`` (C7 Stage 2,
+# Layer A). ``time.monotonic`` is exposed as a module attribute so tests can
+# inject a fake clock; it keeps the interval immune to wall-clock jumps. The lock
+# serialises the pass inside a single process only -- separate worker processes
+# keep their own copy of this state and are intentionally NOT coordinated here.
+_lifecycle_clock = time.monotonic
+_lifecycle_last_run = None
+_lifecycle_lock = threading.Lock()
+
+# Stable 64-bit key for the PostgreSQL transaction-level advisory lock that
+# coordinates the lifecycle pass across worker *processes* (C7 Stage 2, Layer B).
+# A fixed constant means every process contends on the same lock; the lock is
+# transaction-scoped, so the database releases it when the transaction ends.
+LIFECYCLE_ADVISORY_LOCK_KEY = 8385057620384755968
+
+def _lifecycle_throttle_seconds() -> float:
+    """Return the configured lifecycle throttle interval, in seconds.
+
+    Reads ``PACKAGE_LIFECYCLE_THROTTLE_SECONDS`` (default ``300``). ``0``
+    disables the time-based throttle while still serialising concurrent runs.
+    A missing, blank, non-numeric or negative value falls back to the default so
+    a bad configuration can never silently disable the throttle.
+    """
+    raw = os.getenv("PACKAGE_LIFECYCLE_THROTTLE_SECONDS")
+    if raw is None or not raw.strip():
+        return DEFAULT_LIFECYCLE_THROTTLE_SECONDS
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_LIFECYCLE_THROTTLE_SECONDS
+    if value != value or value < 0:  # NaN or negative -> default
+        return DEFAULT_LIFECYCLE_THROTTLE_SECONDS
+    return value
+
+def _reset_lifecycle_throttle() -> bool:
+    """Test helper: clear the last-attempt timestamp only.
+
+    Thread-safe and never disturbs an in-flight run: it acquires the *production*
+    non-blocking lock, so it returns ``False`` without changing anything while a
+    lifecycle pass holds the lock. Tests call it before a request that must run
+    the pass, keeping results independent of execution order.
+    """
+    global _lifecycle_last_run
+    if not _lifecycle_lock.acquire(blocking=False):
+        return False
+    try:
+        _lifecycle_last_run = None
+    finally:
+        _lifecycle_lock.release()
+    return True
+
+def _run_lifecycle_updates(db: Session):
     today = _today_utc()
     auto_archive_days_raw = os.getenv("AUTO_ARCHIVE_DAYS", "30")
     try:
@@ -114,6 +169,72 @@ def _apply_lifecycle_updates(db: Session):
 
     if changed:
         db.commit()
+
+def _lifecycle_dialect_name(db: Session) -> str | None:
+    """Best-effort dialect name for the session's bind, or ``None`` when unknown.
+
+    Real SQLAlchemy sessions always expose ``get_bind()``; the ``None`` fallback
+    only covers lightweight session doubles used in tests, which are treated as
+    non-PostgreSQL so no PostgreSQL-specific SQL is ever issued for them.
+    """
+    get_bind = getattr(db, "get_bind", None)
+    if get_bind is None:
+        return None
+    bind = get_bind()
+    return getattr(getattr(bind, "dialect", None), "name", None)
+
+def _acquire_lifecycle_advisory_lock(db: Session) -> bool:
+    """Try the cross-process PostgreSQL advisory lock for the lifecycle pass.
+
+    Non-PostgreSQL dialects bypass the lock entirely and return ``True`` so the
+    existing behaviour is preserved. On PostgreSQL this issues the transaction-
+    level ``pg_try_advisory_xact_lock`` and reports whether the lock was granted;
+    a ``False`` result means another worker process is already running the pass,
+    so the caller skips. The lock is scoped to the session's current transaction
+    and released by the database at its end, so no extra commit/rollback/close is
+    introduced here.
+    """
+    if _lifecycle_dialect_name(db) != "postgresql":
+        return True
+    result = db.execute(
+        text("SELECT pg_try_advisory_xact_lock(:lock_key)"),
+        {"lock_key": LIFECYCLE_ADVISORY_LOCK_KEY},
+    )
+    return bool(result.scalar())
+
+def _apply_lifecycle_updates(db: Session):
+    """Run the expiry/archive pass at most once per process throttle interval.
+
+    Layer A (process-local, unchanged): a non-blocking threading lock makes the
+    interval check and the execute/skip decision atomic inside one process.
+    Layer B: on PostgreSQL, after the local gate allows execution, a transaction-
+    level advisory lock coordinates the pass across worker processes; if it cannot
+    be acquired, execution is skipped immediately. Non-PostgreSQL dialects bypass
+    Layer B and keep the previous behaviour.
+
+    Attempt-based: the timestamp is recorded when a pass *starts*, so a no-op run
+    still consumes the interval and a failed run is not retried before the
+    interval elapses. A run skipped because the advisory lock is held is not an
+    attempt, so it does not consume the interval. Exceptions propagate unchanged
+    (database errors are never swallowed).
+    """
+    global _lifecycle_last_run
+    if not _lifecycle_lock.acquire(blocking=False):
+        # Another thread in this process is already running the pass.
+        return
+    try:
+        interval = _lifecycle_throttle_seconds()
+        now = _lifecycle_clock()
+        if interval > 0 and _lifecycle_last_run is not None:
+            if (now - _lifecycle_last_run) < interval:
+                return
+        if not _acquire_lifecycle_advisory_lock(db):
+            # Another worker process holds the cross-process lock; skip.
+            return
+        _lifecycle_last_run = now
+        _run_lifecycle_updates(db)
+    finally:
+        _lifecycle_lock.release()
 
 def _detect_violation(text: str) -> str | None:
     v = (text or "").lower()

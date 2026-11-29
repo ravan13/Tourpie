@@ -127,6 +127,9 @@ class _Base(unittest.TestCase):
 
     def _search(self, **kwargs):
         self.counter.reset()
+        # Force the lifecycle pass to run on every call so the fixed query count
+        # stays valid under the C7 Stage 2 process-local throttle.
+        packages_router._reset_lifecycle_throttle()
         items = packages_router.search_packages(db=self.db, **kwargs)
         return items, self.counter.count()
 

@@ -11,6 +11,7 @@ import secrets
 from typing import List, Optional
 from urllib.parse import urlsplit
 from ..deps import get_current_user, get_token_payload
+from ..utils import as_utc as _as_utc
 import logging
 import os
 
@@ -270,13 +271,6 @@ def _normalize_phone(phone: str) -> str:
     if not digits.isdigit() or len(digits) < 8 or len(digits) > 15:
         raise HTTPException(status_code=400, detail="Invalid phone number")
     return f"+{digits}"
-
-def _as_utc(dt_value: datetime | None) -> datetime | None:
-    if not dt_value:
-        return None
-    if dt_value.tzinfo is None:
-        return dt_value.replace(tzinfo=timezone.utc)
-    return dt_value.astimezone(timezone.utc)
 
 def _consume_rate_limit(
     *,

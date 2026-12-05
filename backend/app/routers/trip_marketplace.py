@@ -14,6 +14,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from .. import database, models, schemas
 from ..deps import get_current_user, require_roles
+from ..utils import as_utc as _as_utc
 
 
 router = APIRouter()
@@ -1490,7 +1491,7 @@ def accept_trip_offer(
     offer_status_value = getattr(offer.status, "value", offer.status) if offer.status else None
     if offer_status_value != "submitted":
         raise HTTPException(status_code=400, detail="Offer cannot be accepted")
-    if offer.expires_at and offer.expires_at <= _utcnow():
+    if offer.expires_at and _as_utc(offer.expires_at) <= _utcnow():
         raise HTTPException(status_code=400, detail="Offer has expired")
 
     now = _utcnow()
@@ -1932,7 +1933,7 @@ def create_trip_offer(
     if existing:
         raise HTTPException(status_code=409, detail="Offer already exists; use PATCH to edit it")
 
-    if req.expires_at and req.expires_at < _utcnow():
+    if req.expires_at and _as_utc(req.expires_at) < _utcnow():
         raise HTTPException(status_code=400, detail="Request expired")
 
     is_draft = bool(getattr(body, "is_draft", False))

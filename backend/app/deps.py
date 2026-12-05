@@ -5,6 +5,7 @@ from sqlalchemy import func
 import datetime
 
 from . import auth, database, models
+from .utils import as_utc
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="users/login")
 oauth2_optional = OAuth2PasswordBearer(tokenUrl="users/login", auto_error=False)
@@ -35,10 +36,7 @@ def _load_user_from_payload(payload: dict, db: Session) -> models.User:
             raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
         expires_at = getattr(session, "expires_at", None)
         if expires_at:
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=datetime.timezone.utc)
-            else:
-                expires_at = expires_at.astimezone(datetime.timezone.utc)
+            expires_at = as_utc(expires_at)
             if datetime.datetime.now(datetime.timezone.utc) > expires_at:
                 session.revoked_at = datetime.datetime.now(datetime.timezone.utc)
                 db.commit()
@@ -47,8 +45,7 @@ def _load_user_from_payload(payload: dict, db: Session) -> models.User:
         banned_until = getattr(user, "banned_until", None)
         if not banned_until:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account restricted")
-        if banned_until.tzinfo is None:
-            banned_until = banned_until.replace(tzinfo=datetime.timezone.utc)
+        banned_until = as_utc(banned_until)
         if datetime.datetime.now(datetime.timezone.utc) < banned_until:
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account restricted")
     return user

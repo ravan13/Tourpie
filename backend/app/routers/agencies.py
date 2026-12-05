@@ -8,6 +8,7 @@ from datetime import datetime, timezone, date, timedelta
 from pathlib import Path
 from .. import models, schemas, database, auth
 from ..deps import get_current_user
+from .packages import _today_utc
 import logging
 import os
 import secrets
@@ -604,8 +605,8 @@ def list_availability(
     user: models.User = Depends(get_current_user),
 ):
     require_agency_or_admin(user, agency_id)
-    start_date = date.fromisoformat(start) if start else date.today()
-    end_date = date.fromisoformat(end) if end else date.fromisoformat((date.today()).isoformat())
+    start_date = date.fromisoformat(start) if start else _today_utc()
+    end_date = date.fromisoformat(end) if end else date.fromisoformat((_today_utc()).isoformat())
     if end is None:
         end_date = date.fromordinal(start_date.toordinal() + 60)
     rows = (

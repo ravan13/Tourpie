@@ -51,7 +51,7 @@ class User(Base):
     hashed_password = Column(String, nullable=False)
     full_name = Column(String)
     role = Column(Enum(UserRole), default=UserRole.USER)
-    agency_id = Column(Integer, ForeignKey("agencies.id"), nullable=True)
+    agency_id = Column(Integer, ForeignKey("agencies.id"), nullable=True, index=True)
     admin_2fa_code_hash = Column(String, nullable=True)
     admin_2fa_expires_at = Column(DateTime, nullable=True)
     admin_2fa_sent_at = Column(DateTime, nullable=True)
@@ -349,8 +349,8 @@ class Booking(Base):
     __tablename__ = "bookings"
 
     id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.id"))
-    package_id = Column(Integer, ForeignKey("packages.id"))
+    user_id = Column(Integer, ForeignKey("users.id"), index=True)
+    package_id = Column(Integer, ForeignKey("packages.id"), index=True)
     booking_date = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
     travel_date = Column(DateTime)
     number_of_people = Column(Integer)
@@ -375,8 +375,8 @@ class Review(Base):
     __tablename__ = "reviews"
 
     id = Column(Integer, primary_key=True)
-    user_id = Column(Integer, ForeignKey("users.id"))
-    package_id = Column(Integer, ForeignKey("packages.id"))
+    user_id = Column(Integer, ForeignKey("users.id"), index=True)
+    package_id = Column(Integer, ForeignKey("packages.id"), index=True)
     rating = Column(Integer)
     comment = Column(Text)
     is_hidden = Column(Boolean, default=False)

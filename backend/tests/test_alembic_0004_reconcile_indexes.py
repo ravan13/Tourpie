@@ -150,7 +150,19 @@ class ManifestTests(unittest.TestCase):
             for index in table.indexes
             if len(index.expressions) == 1
         }
-        self.assertCountEqual(single_column, [n for _t, n, _c, _u in mig.MANIFEST])
+        # Revision 0006 owns five further single-column indexes that the frozen
+        # 0004 manifest deliberately does not list. The model metadata inventory
+        # is the union of this manifest and those explicitly named indexes.
+        owned_by_0006 = [
+            "ix_users_agency_id",
+            "ix_bookings_user_id",
+            "ix_bookings_package_id",
+            "ix_reviews_user_id",
+            "ix_reviews_package_id",
+        ]
+        self.assertCountEqual(
+            single_column, [n for _t, n, _c, _u in mig.MANIFEST] + owned_by_0006
+        )
 
     def test_owned_by_0003_matches_model_metadata(self):
         metadata = Base.metadata.tables

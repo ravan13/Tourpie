@@ -1,6 +1,7 @@
 "use client";
 
 import { api, getStoredToken, getStoredTokenPayload } from "@/lib/api";
+import { agencyStatusRoute, normalizeAgencyStatus } from "@/lib/agencyStatus";
 import { useLanguage } from "@/context/LanguageContext";
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
@@ -33,16 +34,9 @@ export default function AgencyRegisterPage() {
         return;
       }
       if (role === "agency") {
-        const statusValue = (agencyStatus || "").toLowerCase();
-        if (statusValue === "approved") {
-          router.replace("/agency");
-          return;
-        }
-        if (statusValue === "rejected") {
-          router.replace("/agency/rejected");
-          return;
-        }
-        router.replace("/agency/pending-review");
+        // The agency lifecycle routing table lives in `@/lib/agencyStatus`; the
+        // layout re-resolves the live status authoritatively.
+        router.replace(agencyStatusRoute(normalizeAgencyStatus(agencyStatus)));
         return;
       }
       router.replace("/dashboard");

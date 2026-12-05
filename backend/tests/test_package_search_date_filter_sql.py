@@ -124,6 +124,8 @@ class _Base(unittest.TestCase):
         )
         self.db = self.Session()
         self.counter = _StatementCounter(self.engine)
+        # Public packages must belong to an active agency to be discoverable.
+        self.agency = self._agency("Public")
         # Use the router's own "today" so the base visibility window matches.
         self.today = packages_router._today_utc()
 
@@ -139,6 +141,16 @@ class _Base(unittest.TestCase):
     def _iso(self, offset):
         return self._day(offset).isoformat()
 
+    def _agency(self, name):
+        agency = models.Agency(
+            name=name,
+            description=f"{name} description",
+            contact_email=f"{name.lower()}@example.com",
+            status="active",
+        )
+        self.db.add(agency)
+        return agency
+
     def _package(self, title, start_off=None, end_off=None, price=100.0, duration=2):
         pkg = models.Package(
             title=title,
@@ -148,6 +160,7 @@ class _Base(unittest.TestCase):
             destination="Baku",
             duration_days=duration,
             capacity=2,
+            agency=self.agency,
             start_date=None if start_off is None else self._day(start_off),
             end_date=None if end_off is None else self._day(end_off),
         )

@@ -12,7 +12,8 @@ These tests verify that:
   * a missing package falls back to ``str(package_id)`` and a missing user to
     ``None``,
   * reviews sharing a package/user id are all resolved,
-  * authorization is unchanged (non-admin non-owner is rejected before any query).
+  * authorization still rejects a non-owner before the review queries (agency
+    callers now first resolve their own `active` agency).
 
 No database is used: ``db`` is a scripted fake and the router is imported
 in-process with no connection.
@@ -103,6 +104,10 @@ def make_user(uid, full_name):
     return types.SimpleNamespace(id=uid, full_name=full_name)
 
 
+def make_agency(agency_id, status=models.AgencyStatus.ACTIVE.value):
+    return types.SimpleNamespace(id=agency_id, status=status, name=f"Agency {agency_id}")
+
+
 def admin():
     return types.SimpleNamespace(id=1, role=models.UserRole.ADMIN, agency_id=None)
 
@@ -139,7 +144,7 @@ class BatchedReviewTests(unittest.TestCase):
     def test_exact_response_fields_and_ordering(self):
         created = datetime.datetime(2026, 2, 9, 8, 30, 0)
         reviews = [make_review(1, 10, 100, rating=5, comment="great", created_at=created)]
-        db = FakeDb([reviews, [make_package(10, "Kyoto Escape")], [make_user(100, "Ann Lee")]])
+        db = FakeDb([[make_agency(7)], reviews, [make_package(10, "Kyoto Escape")], [make_user(100, "Ann Lee")]])
 
         out = agencies.list_agency_reviews(agency_id=7, db=db, user=agency_user(7))
 
@@ -218,23 +223,25 @@ class BatchedReviewTests(unittest.TestCase):
 
 
 class AuthorizationTests(unittest.TestCase):
-    def test_non_owner_agency_user_is_forbidden_before_any_query(self):
+    def test_non_owner_agency_user_is_forbidden(self):
         db = FakeDb([])
 
         with self.assertRaises(HTTPException) as ctx:
             agencies.list_agency_reviews(agency_id=99, db=db, user=agency_user(7))
 
         self.assertEqual(ctx.exception.status_code, 403)
-        self.assertEqual(db.query_calls, 0)
+        # Authorization is resolved before the review queries; the single query is
+        # the active-agency lookup (the user's own agency id, which resolves to none).
+        self.assertEqual(db.query_calls, 1)
 
     def test_owning_agency_user_is_allowed(self):
         reviews = [make_review(1, 10, 100)]
-        db = FakeDb([reviews, [make_package(10, "Owned")], [make_user(100, "Ann")]])
+        db = FakeDb([[make_agency(7)], reviews, [make_package(10, "Owned")], [make_user(100, "Ann")]])
 
         out = agencies.list_agency_reviews(agency_id=7, db=db, user=agency_user(7))
 
         self.assertEqual(len(out), 1)
-        self.assertEqual(db.query_calls, 3)
+        self.assertEqual(db.query_calls, 4)  # 1 active-agency lookup + 3 review queries
 
 
 if __name__ == "__main__":

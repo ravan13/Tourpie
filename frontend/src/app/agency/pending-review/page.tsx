@@ -2,41 +2,16 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect } from "react";
 import Logo from "@/components/Logo";
-import { clearSessionToken, getStoredTokenPayload } from "@/lib/api";
+import { clearSessionToken } from "@/lib/api";
 import { useLanguage } from "@/context/LanguageContext";
 
+// Routing for this page (including redirecting active / rejected / suspended /
+// deleted agencies away) is owned by `agency/layout.tsx`, which resolves the
+// live agency status. This page only presents the pending-review experience.
 export default function AgencyPendingReviewPage() {
   const { t } = useLanguage();
   const router = useRouter();
-  const payload = getStoredTokenPayload();
-  const role = typeof payload?.role === "string" ? payload.role : null;
-  const agencyStatus = typeof payload?.agency_status === "string" ? payload.agency_status : null;
-  const statusValue = (agencyStatus || "").toLowerCase();
-
-  useEffect(() => {
-    if (role !== "agency") {
-      router.replace(role === "admin" ? "/admin" : role === "user" ? "/dashboard" : "/login");
-      return;
-    }
-    if (statusValue === "approved") {
-      router.replace("/agency");
-      return;
-    }
-    if (statusValue === "rejected") {
-      router.replace("/agency/rejected");
-      return;
-    }
-  }, [router, role, statusValue]);
-
-  if (role !== "agency" || statusValue === "approved" || statusValue === "rejected") {
-    return (
-      <div className="min-h-screen bg-gray-50 flex items-center justify-center">
-        <div className="text-sm font-bold text-gray-500">{t("common_loading")}</div>
-      </div>
-    );
-  }
 
   return (
     <div className="min-h-screen bg-gray-50">

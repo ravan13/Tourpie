@@ -7,7 +7,7 @@ from typing import List, Optional
 from datetime import datetime, timezone, date, timedelta
 from pathlib import Path
 from .. import models, schemas, database, auth
-from ..deps import get_current_user
+from ..deps import _normalize_agency_status, get_current_user, require_approved_agency
 from ..privacy import is_anonymized_user
 from .packages import _today_utc
 import logging
@@ -15,6 +15,21 @@ import os
 import secrets
 
 router = APIRouter()
+
+# Allowed ``Agency.status`` transitions through the generic ``PUT /agencies/{id}``
+# endpoint. The generic endpoint is limited to the suspend / restore pair; every
+# lifecycle move that carries side effects or an approval decision must go through
+# its dedicated workflow instead:
+#   * ``pending -> active``   only via ``POST /agencies/applications/{id}/approve``
+#   * ``pending -> rejected`` only via ``POST /agencies/applications/{id}/reject``
+#   * any ``-> deleted``      only via ``DELETE /agencies/{id}`` (bans users,
+#     demotes roles, archives packages and anonymizes the agency)
+# Any pair not listed here is rejected, so the generic update can never bypass
+# those workflows and ``deleted`` stays terminal.
+_ALLOWED_AGENCY_STATUS_TRANSITIONS = {
+    (models.AgencyStatus.ACTIVE.value, models.AgencyStatus.SUSPENDED.value),
+    (models.AgencyStatus.SUSPENDED.value, models.AgencyStatus.ACTIVE.value),
+}
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="users/login")
 
@@ -191,15 +206,88 @@ def require_agency_or_admin(user: models.User, agency_id: int) -> None:
     if int(user.agency_id) != int(agency_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
 
-@router.get("/", response_model=List[schemas.Agency])
+def _resolve_operational_agency(
+    db: Session, user: models.User, agency_id: int
+) -> Optional[models.Agency]:
+    """Authorize an agency-operational request and resolve its target agency.
+
+    Admins may operate on any agency, so they resolve to ``None`` and the caller
+    keeps using the path ``agency_id`` (unchanged admin behaviour). An agency user
+    is delegated to the shared ``require_approved_agency`` dependency: access is
+    only allowed when the caller owns the referenced agency *and* that agency is
+    ``active``. Pending, rejected, suspended, deleted, missing and mismatched
+    agencies are rejected with HTTP 403, and the path ``agency_id`` must match the
+    caller's own agency (a mismatch is refused as ``Not allowed``).
+
+    The returned ``Agency`` lets protected endpoints skip a redundant existence
+    lookup. This helper never weakens the checks: it only tightens the agency
+    branch, never the admin branch.
+    """
+    if _role_value(user) == "admin":
+        return None
+    agency = require_approved_agency(user=user, db=db)
+    if int(agency.id) != int(agency_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
+    return agency
+
+@router.get("/", response_model=List[schemas.AgencyPublic])
 def get_agencies(skip: int = 0, limit: int = 100, db: Session = Depends(database.get_db)):
-    return db.query(models.Agency).offset(skip).limit(limit).all()
+    # Public agency directory: anonymous callers only ever see ``active`` agencies
+    # through the public schema. Pending / rejected / suspended / deleted records
+    # are never listed here; admins use ``GET /agencies/admin/`` instead.
+    return (
+        db.query(models.Agency)
+        .filter(func.lower(func.trim(models.Agency.status)) == models.AgencyStatus.ACTIVE.value)
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
 
 @router.get("/count", response_model=dict)
 def count_agencies(user: models.User = Depends(get_current_user), db: Session = Depends(database.get_db)):
     require_admin(user)
     total = db.query(models.Agency).count()
     return {"total": total}
+
+@router.get("/admin/", response_model=List[schemas.Agency])
+def admin_list_agencies(
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(database.get_db),
+    user: models.User = Depends(get_current_user),
+):
+    # Admin agency directory: explicit admin authorization, every canonical status,
+    # full administrative schema (includes tax_vat_info / subscription_status /
+    # custom_trip_requests_enabled).
+    require_admin(user)
+    return db.query(models.Agency).offset(skip).limit(limit).all()
+
+@router.get("/admin/{agency_id}", response_model=schemas.Agency)
+def admin_get_agency(
+    agency_id: int,
+    db: Session = Depends(database.get_db),
+    user: models.User = Depends(get_current_user),
+):
+    # Admin agency detail: any canonical status, full administrative schema.
+    require_admin(user)
+    agency = db.query(models.Agency).filter(models.Agency.id == agency_id).first()
+    if not agency:
+        raise HTTPException(status_code=404, detail="Agency not found")
+    return agency
+
+@router.get("/me", response_model=schemas.Agency)
+def get_my_agency(
+    db: Session = Depends(database.get_db),
+    user: models.User = Depends(get_current_user),
+):
+    # An agency's own record, at any status, with the full self-service schema so
+    # onboarding / profile editing keeps working for pending and suspended agencies.
+    if _role_value(user) != "agency" or not user.agency_id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency access required")
+    agency = db.query(models.Agency).filter(models.Agency.id == user.agency_id).first()
+    if not agency:
+        raise HTTPException(status_code=404, detail="Agency not found")
+    return agency
 
 @router.post("/", response_model=schemas.Agency)
 def create_agency(
@@ -336,7 +424,7 @@ def apply_as_agency(
         country=country,
         office_address=office_address,
         tax_vat_info=tax_vat_info,
-        status="inactive",
+        status=models.AgencyStatus.PENDING.value,
     )
     db.add(agency)
     db.commit()
@@ -418,7 +506,7 @@ def approve_agency_application(
     if app_row.agency_id:
         agency = db.query(models.Agency).filter(models.Agency.id == app_row.agency_id).first()
         if agency:
-            agency.status = "active"
+            agency.status = models.AgencyStatus.ACTIVE.value
 
     agency_user = db.query(models.User).filter(models.User.id == app_row.user_id).first()
     if agency_user and app_row.agency_id:
@@ -448,7 +536,7 @@ def reject_agency_application(
     if app_row.agency_id:
         agency = db.query(models.Agency).filter(models.Agency.id == app_row.agency_id).first()
         if agency:
-            agency.status = "inactive"
+            agency.status = models.AgencyStatus.REJECTED.value
 
     db.commit()
     db.refresh(app_row)
@@ -487,9 +575,17 @@ def download_agency_application_document(
 
     return FileResponse(str(abs_path), media_type=_document_media_type(abs_path))
 
-@router.get("/{agency_id}", response_model=schemas.Agency)
+@router.get("/{agency_id}", response_model=schemas.AgencyPublic)
 def get_agency(agency_id: int, db: Session = Depends(database.get_db)):
-    agency = db.query(models.Agency).filter(models.Agency.id == agency_id).first()
+    # Public agency detail: only ``active`` agencies, public schema. Any other
+    # status (pending / rejected / suspended / deleted) is indistinguishable from a
+    # non-existent agency and returns 404 so callers cannot enumerate them.
+    agency = (
+        db.query(models.Agency)
+        .filter(models.Agency.id == agency_id)
+        .filter(func.lower(func.trim(models.Agency.status)) == models.AgencyStatus.ACTIVE.value)
+        .first()
+    )
     if not agency:
         raise HTTPException(status_code=404, detail="Agency not found")
     return agency
@@ -501,13 +597,45 @@ def update_agency(
     db: Session = Depends(database.get_db),
     user: models.User = Depends(get_current_user),
 ):
+    # Ownership / explicit admin authorization: an admin may target any agency, an
+    # agency user only its own (a path/agency mismatch is refused). This also covers
+    # the pending-agency case so onboarding profile edits stay available.
     require_agency_or_admin(user, agency_id)
-    data = body.model_dump(exclude_unset=True)
-    if user.role != models.UserRole.ADMIN and "subscription_status" in data:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
+
+    provided = body.model_dump(exclude_unset=True)
+
+    if _role_value(user) == "admin":
+        # Admin: apply only the explicitly enumerated administrative fields (no
+        # arbitrary model-field mass assignment).
+        data = schemas.AgencyAdminUpdate(**provided).model_dump(exclude_unset=True)
+    else:
+        # Agency: privileged / system-managed fields must never be writable. Reject
+        # the request explicitly instead of silently ignoring the change.
+        forbidden = sorted(set(provided) - set(schemas.AgencySelfUpdate.model_fields))
+        if forbidden:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Not allowed to modify: {', '.join(forbidden)}",
+            )
+        data = schemas.AgencySelfUpdate(**provided).model_dump(exclude_unset=True)
+
     agency = db.query(models.Agency).filter(models.Agency.id == agency_id).first()
     if not agency:
         raise HTTPException(status_code=404, detail="Agency not found")
+
+    # A status change must follow the explicit lifecycle policy; every other move is
+    # refused (``deleted`` is terminal, ``rejected -> active`` and ``active -> pending``
+    # are not permitted). Validating before any mutation keeps a rejected request from
+    # partially modifying the agency.
+    if "status" in data:
+        current_status = _normalize_agency_status(getattr(agency, "status", None))
+        target_status = _normalize_agency_status(data["status"])
+        if (current_status, target_status) not in _ALLOWED_AGENCY_STATUS_TRANSITIONS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid agency status transition: {current_status or 'unknown'} -> {target_status}",
+            )
+
     for k, v in data.items():
         setattr(agency, k, v)
     db.commit()
@@ -540,7 +668,7 @@ def delete_agency(
         p.archived_at = now
         p.updated_at = now
 
-    agency.status = "deleted"
+    agency.status = models.AgencyStatus.DELETED.value
     agency.name = f"deleted_agency_{agency_id}"
     agency.description = None
     agency.website = None
@@ -568,10 +696,11 @@ def get_agency_stats(
     db: Session = Depends(database.get_db),
     user: models.User = Depends(get_current_user),
 ):
-    require_agency_or_admin(user, agency_id)
-    agency = db.query(models.Agency).filter(models.Agency.id == agency_id).first()
-    if not agency:
-        raise HTTPException(status_code=404, detail="Agency not found")
+    agency = _resolve_operational_agency(db, user, agency_id)
+    if agency is None:
+        agency = db.query(models.Agency).filter(models.Agency.id == agency_id).first()
+        if not agency:
+            raise HTTPException(status_code=404, detail="Agency not found")
 
     # Aggregate in SQL: one package COUNT plus one Booking aggregate query.
     # ``active`` mirrors the previous case-sensitive ``status != "cancelled"`` check
@@ -605,7 +734,7 @@ def list_availability(
     db: Session = Depends(database.get_db),
     user: models.User = Depends(get_current_user),
 ):
-    require_agency_or_admin(user, agency_id)
+    _resolve_operational_agency(db, user, agency_id)
     start_date = date.fromisoformat(start) if start else _today_utc()
     end_date = date.fromisoformat(end) if end else date.fromisoformat((_today_utc()).isoformat())
     if end is None:
@@ -627,7 +756,7 @@ def upsert_availability(
     db: Session = Depends(database.get_db),
     user: models.User = Depends(get_current_user),
 ):
-    require_agency_or_admin(user, agency_id)
+    _resolve_operational_agency(db, user, agency_id)
     try:
         d = date.fromisoformat(body.date)
     except Exception:
@@ -655,7 +784,7 @@ def delete_availability(
     db: Session = Depends(database.get_db),
     user: models.User = Depends(get_current_user),
 ):
-    require_agency_or_admin(user, agency_id)
+    _resolve_operational_agency(db, user, agency_id)
     try:
         d = date.fromisoformat(date_str)
     except Exception:
@@ -678,7 +807,7 @@ def list_customers(
     db: Session = Depends(database.get_db),
     user: models.User = Depends(get_current_user),
 ):
-    require_agency_or_admin(user, agency_id)
+    _resolve_operational_agency(db, user, agency_id)
     rows = (
         db.query(
             models.User.id.label("user_id"),
@@ -715,10 +844,11 @@ def get_analytics(
     db: Session = Depends(database.get_db),
     user: models.User = Depends(get_current_user),
 ):
-    require_agency_or_admin(user, agency_id)
-    agency = db.query(models.Agency).filter(models.Agency.id == agency_id).first()
-    if not agency:
-        raise HTTPException(status_code=404, detail="Agency not found")
+    agency = _resolve_operational_agency(db, user, agency_id)
+    if agency is None:
+        agency = db.query(models.Agency).filter(models.Agency.id == agency_id).first()
+        if not agency:
+            raise HTTPException(status_code=404, detail="Agency not found")
     # Count packages in SQL instead of loading the relationship; the empty-package
     # guard below preserves the previous behaviour of skipping the Booking query.
     total_packages = _agency_package_count(db, agency_id)
@@ -779,7 +909,7 @@ def list_agency_reviews(
     db: Session = Depends(database.get_db),
     user: models.User = Depends(get_current_user),
 ):
-    require_agency_or_admin(user, agency_id)
+    _resolve_operational_agency(db, user, agency_id)
     reviews = (
         db.query(models.Review)
         .join(models.Package, models.Review.package_id == models.Package.id)
@@ -827,7 +957,7 @@ def list_team(
     db: Session = Depends(database.get_db),
     user: models.User = Depends(get_current_user),
 ):
-    require_agency_or_admin(user, agency_id)
+    _resolve_operational_agency(db, user, agency_id)
     return (
         db.query(models.AgencyTeamMember)
         .filter(models.AgencyTeamMember.agency_id == agency_id)
@@ -842,7 +972,7 @@ def add_team_member(
     db: Session = Depends(database.get_db),
     user: models.User = Depends(get_current_user),
 ):
-    require_agency_or_admin(user, agency_id)
+    _resolve_operational_agency(db, user, agency_id)
     email = body.email.strip().lower()
     existing = (
         db.query(models.AgencyTeamMember)
@@ -870,7 +1000,7 @@ def remove_team_member(
     db: Session = Depends(database.get_db),
     user: models.User = Depends(get_current_user),
 ):
-    require_agency_or_admin(user, agency_id)
+    _resolve_operational_agency(db, user, agency_id)
     member = db.query(models.AgencyTeamMember).filter(models.AgencyTeamMember.id == member_id).first()
     if not member or member.agency_id != agency_id:
         raise HTTPException(status_code=404, detail="Member not found")

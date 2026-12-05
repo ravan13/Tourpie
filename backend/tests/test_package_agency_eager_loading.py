@@ -2,9 +2,12 @@
 
 ``schemas.Package`` exposes a nested ``agency`` object, so serializing package
 lists used to lazy-load ``Package.agency`` once per distinct agency (an N+1).
-``get_packages``, ``search_packages`` and ``list_my_agency_packages`` now apply
-``joinedload(models.Package.agency)`` (a LEFT OUTER JOIN), so package rows with
-``agency_id = NULL`` are still returned and no extra query is issued.
+``get_packages`` and ``search_packages`` now also scope the public listing to
+packages whose owning Agency is canonically ``active`` (an INNER JOIN), so a
+package with ``agency_id = NULL`` (no owning agency row) is no longer returned
+publicly. All three endpoints still apply ``joinedload(models.Package.agency)``
+so serialization issues no extra query; ``list_my_agency_packages`` keeps its
+LEFT OUTER JOIN because agency/admin management visibility is unchanged.
 
 The tests use a disposable in-memory SQLite database and a
 ``before_cursor_execute`` statement counter — never a production or external
@@ -181,29 +184,28 @@ class GetPackagesEagerLoadTests(_Base):
             lambda: packages_router.get_packages(skip=0, limit=100, db=self.db)
         )
 
-        self.assertEqual(len(items), 2)
-        # Exactly one statement touches agencies: the main LEFT OUTER JOIN.
+        # ``Without`` has no owning agency row, so it is not publicly listed.
+        self.assertEqual([item.title for item in items], ["With"])
+        # Exactly one statement touches agencies: the main JOIN.
         self.assertEqual(queries, FIXED_QUERIES)
         self.assertEqual(len(self.counter.matching("agencies")), 1)
 
         agencies, serialization_queries = self._detach_and_touch_agency(items)
         self.assertEqual(serialization_queries, 0)
-        by_title = {item.title: agency for item, agency in zip(items, agencies)}
-        self.assertEqual(by_title["With"].name, "Alpha")
-        self.assertIsNone(by_title["Without"])
+        self.assertEqual([a.name for a in agencies], ["Alpha"])
         self.assertIsNotNone(with_agency.id)
         self.assertIsNotNone(without_agency.id)
 
-    def test_agency_id_none_returns_none(self):
+    def test_package_without_agency_is_not_publicly_visible(self):
         self._package("NoAgency", agency=None)
         self._finalize()
 
-        items, _ = self._run(
+        items, queries = self._run(
             lambda: packages_router.get_packages(skip=0, limit=100, db=self.db)
         )
 
-        self.assertEqual(len(items), 1)
-        self.assertIsNone(items[0].agency)
+        self.assertEqual(items, [])
+        self.assertEqual(queries, FIXED_QUERIES)
 
     def test_shared_agency_issues_single_agency_statement(self):
         shared = self._agency("Shared")
@@ -310,7 +312,8 @@ class SearchPackagesEagerLoadTests(_Base):
             lambda: packages_router.search_packages(sort_by="best_value", db=self.db)
         )
 
-        self.assertEqual(len(items), 3)
+        # ``Three`` has no owning agency row, so it is not publicly searchable.
+        self.assertEqual(sorted(p.title for p in items), ["One", "Two"])
         self.assertEqual(queries, FIXED_QUERIES)
         self.assertEqual(len(self.counter.matching("agencies")), 1)
         _, serialization_queries = self._detach_and_touch_agency(items)
@@ -382,8 +385,11 @@ class ListMyAgencyPackagesEagerLoadTests(_Base):
         items, queries = self._run(lambda: self._list_my_agency_packages(user))
 
         self.assertEqual(sorted(p.title for p in items), ["Mine1", "Mine2"])
-        self.assertEqual(queries, FIXED_QUERIES)
-        self.assertEqual(len(self.counter.matching("agencies")), 1)
+        # One extra statement resolves the caller's own ``active`` agency (the shared
+        # ``require_approved_agency`` gate) before the package query.
+        self.assertEqual(queries, FIXED_QUERIES + 1)
+        # Two statements touch agencies: the active-agency lookup + the LEFT OUTER JOIN.
+        self.assertEqual(len(self.counter.matching("agencies")), 2)
 
     def test_sort_and_pagination_unchanged(self):
         agency = self._agency("A")

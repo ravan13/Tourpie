@@ -6,7 +6,7 @@ import json
 import secrets
 from sqlalchemy.orm import joinedload
 from .. import models, schemas, database
-from ..deps import get_current_user
+from ..deps import get_current_user, require_approved_agency, _role_value
 from .packages import _normalize_currency, _resolve_unit_price, _apply_lifecycle_updates, _normalize_status, _today_utc
 
 router = APIRouter()
@@ -32,6 +32,24 @@ def _format_package(pkg: models.Package | None):
             pkg.prices = None
     return pkg
 
+def _authorize_booking_agency(db: Session, user: models.User, booking: models.Booking) -> models.Agency:
+    """Authorize an agency-side booking operation and return the acting agency.
+
+    Delegates to the shared ``require_approved_agency`` dependency, which rejects
+    a caller that is not an agency user, has no agency link / a mismatched agency,
+    or whose agency is not canonically ``active`` (``pending`` / ``rejected`` /
+    ``suspended`` / ``deleted`` are all denied with the shared HTTP 403).
+
+    Booking ownership is then verified through the authoritative relationship: a
+    booking carries no ``agency_id`` of its own, so it belongs to an agency solely
+    through ``booking.package.agency_id``. Any client-supplied agency id is
+    intentionally ignored.
+    """
+    acting_agency = require_approved_agency(user=user, db=db)
+    if not booking.package or booking.package.agency_id != acting_agency.id:
+        raise HTTPException(status_code=403, detail="Not allowed to modify this booking")
+    return acting_agency
+
 @router.get("", response_model=List[schemas.Booking])
 @router.get("/", response_model=List[schemas.Booking])
 def get_bookings(
@@ -40,7 +58,7 @@ def get_bookings(
     user: models.User = Depends(get_current_user),
     db: Session = Depends(database.get_db),
 ):
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
+    role_value = _role_value(user)
     if role_value != "admin":
         raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Admin access required")
     bookings = (
@@ -57,7 +75,7 @@ def get_bookings(
 
 @router.get("/count", response_model=dict)
 def count_bookings(user: models.User = Depends(get_current_user), db: Session = Depends(database.get_db)):
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
+    role_value = _role_value(user)
     if role_value != "admin":
         raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Admin access required")
     total = db.query(models.Booking).count()
@@ -193,15 +211,14 @@ def get_agency_booking_requests(
     user: models.User = Depends(get_current_user),
     db: Session = Depends(database.get_db),
 ):
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
-    if role_value != "agency" or not user.agency_id:
-        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Agency access required")
-    resolved_agency_id = user.agency_id or agency_id
+    # Scope strictly to the caller's own active agency. The path ``agency_id`` is
+    # kept only for backward-compatible URLs and is never trusted for authorization.
+    acting_agency = require_approved_agency(user=user, db=db)
     query = (
         db.query(models.Booking)
         .join(models.Package, models.Booking.package_id == models.Package.id)
         .options(joinedload(models.Booking.package).joinedload(models.Package.agency))
-        .filter(models.Package.agency_id == resolved_agency_id)
+        .filter(models.Package.agency_id == acting_agency.id)
         .order_by(models.Booking.booking_date.desc())
     )
     if status:
@@ -226,12 +243,7 @@ def accept_booking(
     )
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
-    if role_value != "agency" or not user.agency_id:
-        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Agency access required")
-    resolved_agency_id = user.agency_id or agency_id
-    if not booking.package or booking.package.agency_id != resolved_agency_id:
-        raise HTTPException(status_code=403, detail="Not allowed to modify this booking")
+    _authorize_booking_agency(db, user, booking)
 
     if booking.status != models.BookingStatus.PENDING.value:
         return booking
@@ -270,12 +282,7 @@ def reject_booking(
     )
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
-    if role_value != "agency" or not user.agency_id:
-        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Agency access required")
-    resolved_agency_id = user.agency_id or agency_id
-    if not booking.package or booking.package.agency_id != resolved_agency_id:
-        raise HTTPException(status_code=403, detail="Not allowed to modify this booking")
+    _authorize_booking_agency(db, user, booking)
 
     if booking.status != models.BookingStatus.PENDING.value:
         return booking
@@ -306,7 +313,7 @@ def admin_set_status(
     user: models.User = Depends(get_current_user),
     db: Session = Depends(database.get_db),
 ):
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
+    role_value = _role_value(user)
     if role_value != "admin":
         raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Admin access required")
 
@@ -377,12 +384,7 @@ def request_more_info(
     )
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
-    if role_value != "agency" or not user.agency_id:
-        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Agency access required")
-    resolved_agency_id = user.agency_id or agency_id
-    if not booking.package or booking.package.agency_id != resolved_agency_id:
-        raise HTTPException(status_code=403, detail="Not allowed to modify this booking")
+    _authorize_booking_agency(db, user, booking)
 
     msg = (body.message or "").strip()
     if not msg:
@@ -420,12 +422,7 @@ def change_price(
     )
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
-    if role_value != "agency" or not user.agency_id:
-        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Agency access required")
-    resolved_agency_id = user.agency_id or agency_id
-    if not booking.package or booking.package.agency_id != resolved_agency_id:
-        raise HTTPException(status_code=403, detail="Not allowed to modify this booking")
+    _authorize_booking_agency(db, user, booking)
 
     if body.offered_total_price <= 0:
         raise HTTPException(status_code=400, detail="Invalid price")
@@ -471,12 +468,7 @@ def send_offer(
     )
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
-    if role_value != "agency" or not user.agency_id:
-        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Agency access required")
-    resolved_agency_id = user.agency_id or agency_id
-    if not booking.package or booking.package.agency_id != resolved_agency_id:
-        raise HTTPException(status_code=403, detail="Not allowed to modify this booking")
+    _authorize_booking_agency(db, user, booking)
 
     if body.offered_total_price is not None:
         if body.offered_total_price <= 0:
@@ -514,7 +506,7 @@ def delete_booking(
     user: models.User = Depends(get_current_user),
     db: Session = Depends(database.get_db),
 ):
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
+    role_value = _role_value(user)
     if role_value != "admin":
         raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Admin access required")
     db_booking = db.query(models.Booking).filter(models.Booking.id == booking_id).first()
@@ -663,12 +655,7 @@ def start_booking(
     )
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
-    if role_value != "agency" or not user.agency_id:
-        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Agency access required")
-    resolved_agency_id = user.agency_id or agency_id
-    if not booking.package or booking.package.agency_id != resolved_agency_id:
-        raise HTTPException(status_code=403, detail="Not allowed to modify this booking")
+    _authorize_booking_agency(db, user, booking)
 
     if booking.status != models.BookingStatus.CONFIRMED.value:
         return booking
@@ -693,12 +680,7 @@ def complete_booking(
     )
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
-    if role_value != "agency" or not user.agency_id:
-        raise HTTPException(status_code=http_status.HTTP_403_FORBIDDEN, detail="Agency access required")
-    resolved_agency_id = user.agency_id or agency_id
-    if not booking.package or booking.package.agency_id != resolved_agency_id:
-        raise HTTPException(status_code=403, detail="Not allowed to modify this booking")
+    _authorize_booking_agency(db, user, booking)
 
     if booking.status != models.BookingStatus.IN_PROGRESS.value:
         return booking

@@ -10,7 +10,7 @@ import json
 import secrets
 from typing import List, Optional
 from urllib.parse import urlsplit
-from ..deps import get_current_user, get_token_payload
+from ..deps import _normalize_agency_status, get_current_user, get_token_payload
 from ..privacy import is_anonymized_user
 from ..utils import as_utc as _as_utc
 import logging
@@ -28,6 +28,11 @@ AVATAR_MAGIC_PREFIXES = {
 }
 MAX_AVATAR_UPLOAD_BYTES = 2 * 1024 * 1024
 MAX_AVATAR_URL_LENGTH = 2048
+
+# The JWT ``agency_status`` claim is derived from the authoritative ``Agency.status``
+# column and may only carry a canonical ``AgencyStatus`` value. Legacy vocabulary
+# (notably ``"approved"``) belongs to ``AgencyApplication`` and must never leak here.
+_CANONICAL_AGENCY_STATUSES = {status.value for status in models.AgencyStatus}
 
 def _avatar_data_url_matches_type(mime_type: str, decoded: bytes) -> bool:
     if mime_type == "image/webp":
@@ -188,17 +193,15 @@ def _issue_access_token_for_user(
 
     token_payload: dict[str, object] = {"sub": user.email, "role": role_value, "sid": session.session_id, "remember_me": remember_me}
     if role_value == "agency":
-        latest_app = (
-            db.query(models.AgencyApplication)
-            .filter(models.AgencyApplication.user_id == user.id)
-            .order_by(models.AgencyApplication.submitted_at.desc())
-            .first()
-        )
         token_payload["agency_id"] = user.agency_id
-        if latest_app and hasattr(latest_app.status, "value"):
-            token_payload["agency_status"] = latest_app.status.value
-        else:
-            token_payload["agency_status"] = "approved" if user.agency_id else None
+        agency_status: Optional[str] = None
+        if user.agency_id is not None:
+            agency = db.query(models.Agency).filter(models.Agency.id == user.agency_id).first()
+            if agency is not None:
+                normalized_status = _normalize_agency_status(getattr(agency, "status", None))
+                if normalized_status in _CANONICAL_AGENCY_STATUSES:
+                    agency_status = normalized_status
+        token_payload["agency_status"] = agency_status
 
     access_token = auth.create_access_token(data=token_payload, expires_delta=expires_delta)
     return {"access_token": access_token, "token_type": "bearer"}

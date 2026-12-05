@@ -5,7 +5,7 @@ from typing import List
 import json
 from .. import models, schemas, database
 from ..deps import get_current_user
-from .packages import _apply_lifecycle_updates, _today_utc
+from .packages import _apply_lifecycle_updates, _apply_public_agency_scope, _today_utc
 from sqlalchemy import or_
 
 router = APIRouter()
@@ -38,8 +38,7 @@ def get_trending_packages(limit: int = 5, db: Session = Depends(database.get_db)
     _apply_lifecycle_updates(db)
     today = _today_utc()
     trending = (
-        db.query(models.Package)
-        .join(models.Booking)
+        _apply_public_agency_scope(db.query(models.Package).join(models.Booking))
         .filter(models.Package.status == "active")
         .filter(or_(models.Package.start_date.is_(None), models.Package.start_date <= today))
         .filter(or_(models.Package.end_date.is_(None), models.Package.end_date >= today))
@@ -53,7 +52,7 @@ def get_trending_packages(limit: int = 5, db: Session = Depends(database.get_db)
     if len(trending) < limit:
         remaining = limit - len(trending)
         latest = (
-            db.query(models.Package)
+            _apply_public_agency_scope(db.query(models.Package))
             .filter(models.Package.status == "active")
             .filter(or_(models.Package.start_date.is_(None), models.Package.start_date <= today))
             .filter(or_(models.Package.end_date.is_(None), models.Package.end_date >= today))
@@ -73,8 +72,7 @@ def get_top_rated_packages(limit: int = 5, db: Session = Depends(database.get_db
     _apply_lifecycle_updates(db)
     today = _today_utc()
     top_rated = (
-        db.query(models.Package)
-        .join(models.Review)
+        _apply_public_agency_scope(db.query(models.Package).join(models.Review))
         .filter(models.Package.status == "active")
         .filter(or_(models.Package.start_date.is_(None), models.Package.start_date <= today))
         .filter(or_(models.Package.end_date.is_(None), models.Package.end_date >= today))
@@ -88,7 +86,7 @@ def get_top_rated_packages(limit: int = 5, db: Session = Depends(database.get_db
     if len(top_rated) < limit:
         remaining = limit - len(top_rated)
         latest = (
-            db.query(models.Package)
+            _apply_public_agency_scope(db.query(models.Package))
             .filter(models.Package.status == "active")
             .filter(or_(models.Package.start_date.is_(None), models.Package.start_date <= today))
             .filter(or_(models.Package.end_date.is_(None), models.Package.end_date >= today))
@@ -129,7 +127,7 @@ def get_personalized_recommendations(
     booked_destinations = [b.package.destination for b in user_bookings if b.package]
     
     recommendations = (
-        db.query(models.Package)
+        _apply_public_agency_scope(db.query(models.Package))
         .filter(models.Package.destination.in_(booked_destinations))
         .filter(~models.Package.id.in_([b.package_id for b in user_bookings]))
         .filter(models.Package.status == "active")

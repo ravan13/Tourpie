@@ -9,7 +9,7 @@ import re
 import threading
 import time
 from .. import models, schemas, database
-from ..deps import get_current_user, get_optional_user
+from ..deps import get_current_user, get_optional_user, require_approved_agency, _role_value
 from ..privacy import is_anonymized_user
 
 router = APIRouter()
@@ -53,9 +53,43 @@ def _normalize_status(value: str | None) -> str:
     v = (value or "active").strip().lower()
     return v if v in PACKAGE_STATUSES else "active"
 
+def _agency_is_publicly_active(agency) -> bool:
+    """True only when an ``Agency`` row exists and is canonically ``active``.
+
+    Only ``Agency.status == "active"`` is exposed to the public. The remaining
+    canonical statuses (``pending`` / ``rejected`` / ``suspended`` / ``deleted``)
+    and a missing agency row (``None``) are not publicly visible.
+    """
+    if agency is None:
+        return False
+    status_value = getattr(agency, "status", None)
+    status_value = (status_value or "").strip().lower()
+    return status_value == models.AgencyStatus.ACTIVE.value
+
+
+def _apply_public_agency_scope(query):
+    """Restrict a ``Package`` query to packages of canonically ``active`` agencies.
+
+    Public package discovery endpoints must never expose the packages of a
+    non-active agency: a suspended agency's packages can keep
+    ``Package.status == "active"`` and would otherwise leak into public results.
+    The INNER JOIN on the owning agency drops rows with ``agency_id IS NULL``
+    (no Agency row), and a single predicate keeps only canonically active
+    agencies. The join is part of the existing SELECT, so it adds no statement
+    and no N+1.
+    """
+    return query.join(
+        models.Agency, models.Package.agency_id == models.Agency.id
+    ).filter(
+        func.lower(func.trim(models.Agency.status)) == models.AgencyStatus.ACTIVE.value
+    )
+
+
 def _is_publicly_visible(pkg) -> bool:
     status_value = _normalize_status(getattr(pkg, "status", None))
     if status_value != "active":
+        return False
+    if not _agency_is_publicly_active(getattr(pkg, "agency", None)):
         return False
     today = _today_utc()
     start_date = getattr(pkg, "start_date", None)
@@ -492,13 +526,31 @@ def format_package(pkg):
     return pkg
 
 
+def _resolve_acting_agency(db: Session, user: models.User) -> Optional[models.Agency]:
+    """Resolve the agency a package-management operation acts on behalf of.
+
+    Admins keep unrestricted access and resolve to ``None`` so their existing
+    behaviour is untouched. An agency user is delegated to the shared
+    ``require_approved_agency`` dependency, which accepts only the caller's own
+    ``active`` agency: a missing agency link, a missing or mismatched agency, and
+    ``pending`` / ``rejected`` / ``suspended`` / ``deleted`` statuses each raise
+    the shared HTTP 403. The returned ``Agency`` lets callers validate package
+    ownership against the authenticated relationship instead of a client-supplied
+    ``agency_id``.
+    """
+    if _role_value(user) == "admin":
+        return None
+    return require_approved_agency(user=user, db=db)
+
+
 @router.get("/", response_model=List[schemas.Package])
 def get_packages(skip: int = 0, limit: int = 100, db: Session = Depends(database.get_db)):
     _apply_lifecycle_updates(db)
     today = _today_utc()
     packages = (
-        db.query(models.Package)
-        .options(joinedload(models.Package.agency))
+        _apply_public_agency_scope(
+            db.query(models.Package).options(joinedload(models.Package.agency))
+        )
         .filter(models.Package.status == "active")
         .filter(or_(models.Package.start_date.is_(None), models.Package.start_date <= today))
         .filter(or_(models.Package.end_date.is_(None), models.Package.end_date >= today))
@@ -549,7 +601,9 @@ def search_packages(
     db: Session = Depends(database.get_db)
 ):
     _apply_lifecycle_updates(db)
-    query = db.query(models.Package).options(joinedload(models.Package.agency))
+    query = _apply_public_agency_scope(
+        db.query(models.Package).options(joinedload(models.Package.agency))
+    )
     today = _today_utc()
     query = (
         query.filter(models.Package.status == "active")
@@ -879,15 +933,16 @@ def list_my_agency_packages(
     db: Session = Depends(database.get_db),
 ):
     _apply_lifecycle_updates(db)
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
+    role_value = _role_value(user)
     if role_value not in ("agency", "admin"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency access required")
-    if role_value == "agency" and not user.agency_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency setup required")
+    # Admins resolve to None (unchanged full access); an agency caller must own an
+    # ``active`` agency (the shared dependency raises 403 otherwise).
+    acting_agency = _resolve_acting_agency(db, user)
 
     query = db.query(models.Package).options(joinedload(models.Package.agency))
-    if role_value == "agency":
-        query = query.filter(models.Package.agency_id == user.agency_id)
+    if acting_agency is not None:
+        query = query.filter(models.Package.agency_id == acting_agency.id)
     if country:
         query = query.filter(models.Package.country.ilike(f"%{country.strip()}%"))
     if city:
@@ -931,15 +986,15 @@ def update_package_status(
     db: Session = Depends(database.get_db),
 ):
     _apply_lifecycle_updates(db)
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
+    role_value = _role_value(user)
     if role_value not in ("agency", "admin"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency access required")
+    acting_agency = _resolve_acting_agency(db, user)
     pkg = db.query(models.Package).filter(models.Package.id == package_id).first()
     if not pkg:
         raise HTTPException(status_code=404, detail="Package not found")
-    if role_value == "agency":
-        if not user.agency_id or pkg.agency_id != user.agency_id:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
+    if acting_agency is not None and pkg.agency_id != acting_agency.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
 
     new_status = _normalize_status(body.status)
     if new_status not in PACKAGE_STATUSES:
@@ -972,15 +1027,15 @@ def duplicate_package(
     db: Session = Depends(database.get_db),
 ):
     _apply_lifecycle_updates(db)
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
+    role_value = _role_value(user)
     if role_value not in ("agency", "admin"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency access required")
+    acting_agency = _resolve_acting_agency(db, user)
     src = db.query(models.Package).filter(models.Package.id == package_id).first()
     if not src:
         raise HTTPException(status_code=404, detail="Package not found")
-    if role_value == "agency":
-        if not user.agency_id or src.agency_id != user.agency_id:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
+    if acting_agency is not None and src.agency_id != acting_agency.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
 
     copied = models.Package(
         title=src.title,
@@ -1022,16 +1077,15 @@ def create_package(
     user: models.User = Depends(get_current_user),
     db: Session = Depends(database.get_db),
 ):
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
+    role_value = _role_value(user)
     if role_value not in ("agency", "admin"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency access required")
-    if role_value == "agency" and not user.agency_id:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency setup required")
+    acting_agency = _resolve_acting_agency(db, user)
 
     _apply_lifecycle_updates(db)
     pkg_data = package.model_dump()
-    if role_value == "agency":
-        pkg_data["agency_id"] = user.agency_id
+    if acting_agency is not None:
+        pkg_data["agency_id"] = acting_agency.id
     elif not pkg_data.get("agency_id"):
         raise HTTPException(status_code=400, detail="agency_id is required")
     pkg_data["images"] = _serialize_text_list(pkg_data.get("images"))
@@ -1086,21 +1140,19 @@ def update_package(
     user: models.User = Depends(get_current_user),
     db: Session = Depends(database.get_db),
 ):
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
+    role_value = _role_value(user)
     if role_value not in ("agency", "admin"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency access required")
+    acting_agency = _resolve_acting_agency(db, user)
     db_package = db.query(models.Package).filter(models.Package.id == package_id).first()
     if not db_package:
         raise HTTPException(status_code=404, detail="Package not found")
-    if role_value == "agency":
-        if not user.agency_id:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency setup required")
-        if db_package.agency_id != user.agency_id:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
+    if acting_agency is not None and db_package.agency_id != acting_agency.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
     
     _apply_lifecycle_updates(db)
     pkg_data = package.model_dump()
-    if role_value == "agency":
+    if acting_agency is not None:
         pkg_data["agency_id"] = db_package.agency_id
     pkg_data["images"] = _serialize_text_list(pkg_data.get("images"))
     pkg_data["highlights"] = _serialize_text_list(pkg_data.get("highlights"))
@@ -1157,17 +1209,15 @@ def delete_package(
     user: models.User = Depends(get_current_user),
     db: Session = Depends(database.get_db),
 ):
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
+    role_value = _role_value(user)
     if role_value not in ("agency", "admin"):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency access required")
+    acting_agency = _resolve_acting_agency(db, user)
     db_package = db.query(models.Package).filter(models.Package.id == package_id).first()
     if not db_package:
         raise HTTPException(status_code=404, detail="Package not found")
-    if role_value == "agency":
-        if not user.agency_id:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency setup required")
-        if db_package.agency_id != user.agency_id:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
+    if acting_agency is not None and db_package.agency_id != acting_agency.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
     
     db.delete(db_package)
     db.commit()
@@ -1180,7 +1230,12 @@ def get_package(
     db: Session = Depends(database.get_db),
 ):
     _apply_lifecycle_updates(db)
-    package = db.query(models.Package).filter(models.Package.id == package_id).first()
+    package = (
+        db.query(models.Package)
+        .options(joinedload(models.Package.agency))
+        .filter(models.Package.id == package_id)
+        .first()
+    )
     if not package:
         raise HTTPException(status_code=404, detail="Package not found")
     role_value = None

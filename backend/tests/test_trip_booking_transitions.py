@@ -122,6 +122,11 @@ def agency():
     return types.SimpleNamespace(id=5, role=models.UserRole.AGENCY, agency_id=2, email="a@example.com", full_name="A")
 
 
+def agency_row():
+    """The active Agency row the authorization lookup resolves for ``agency()``."""
+    return types.SimpleNamespace(id=2, status="active", name="A")
+
+
 def admin():
     return types.SimpleNamespace(id=9, role=models.UserRole.ADMIN, agency_id=None, email="ad@example.com", full_name="Ad")
 
@@ -136,11 +141,23 @@ class TransitionTestCase(unittest.TestCase):
     def assert_http(self, exc, code):
         self.assertEqual(exc.status_code, code, f"expected HTTP {code}, got {exc.status_code}")
 
+    def _script(self, user, *rows):
+        """Build the queued query script for one handler call.
+
+        Step 6D resolves the caller's own *active* agency from the database for
+        agency-side booking operations. For an agency caller that lookup runs
+        right after the booking lookup, so its result is scripted in second.
+        Customers and admins short-circuit without an agency lookup.
+        """
+        if getattr(user, "role", None) == models.UserRole.AGENCY:
+            return [rows[0], agency_row(), *rows[1:]]
+        return list(rows)
+
     def set_booking_status(self, user, booking, status):
         return tm.set_trip_booking_status(
             booking.id,
             schemas.TripBookingStatusUpdateRequest(status=status),
-            db=FakeDb([booking]),
+            db=FakeDb(self._script(user, booking)),
             user=user,
         )
 
@@ -149,7 +166,7 @@ class TransitionTestCase(unittest.TestCase):
             booking.id,
             doc.id,
             schemas.TripBookingDocumentSetStatusRequest(status=status),
-            db=FakeDb([booking, doc]),
+            db=FakeDb(self._script(user, booking, doc)),
             user=user,
         )
 
@@ -157,7 +174,7 @@ class TransitionTestCase(unittest.TestCase):
         return tm.upsert_trip_booking_payment(
             booking.id,
             schemas.TripBookingPaymentUpsertRequest(**fields),
-            db=FakeDb([booking, payment]),
+            db=FakeDb(self._script(user, booking, payment)),
             user=user,
         )
 

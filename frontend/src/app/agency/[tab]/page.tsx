@@ -3522,7 +3522,7 @@ function AgencySettings({ agencyId }: { agencyId: number }) {
         }
         try {
           setLoading(true);
-          const a = await api.agencies.getOne(agencyId);
+          const a = await api.agencies.getMine();
           setForm({
             name: a.name || "",
             description: a.description || "",

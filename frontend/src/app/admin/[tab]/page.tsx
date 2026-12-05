@@ -281,6 +281,45 @@ function AdminVerification() {
   );
 }
 
+// Canonical AgencyStatus labels (Step 9). Keeps the badge text readable for every
+// status instead of leaking the raw value into the UI.
+const AGENCY_STATUS_LABEL_KEYS: Record<string, string> = {
+  pending: "admin_agency_status_pending",
+  active: "admin_agency_status_active",
+  rejected: "admin_agency_status_rejected",
+  suspended: "admin_agency_status_suspended",
+  deleted: "admin_agency_status_deleted",
+};
+
+const AGENCY_STATUS_BADGE_CLASSES: Record<string, string> = {
+  active: "bg-green-50 text-green-700",
+  pending: "bg-amber-50 text-amber-800",
+  suspended: "bg-orange-50 text-orange-800",
+  rejected: "bg-red-50 text-red-700",
+  deleted: "bg-gray-200 text-gray-600",
+};
+
+const AGENCY_ICON_SUSPEND = "M6 6h12v12H6V6Zm2 2v8h8V8H8Z";
+const AGENCY_ICON_RESTORE = "M12 5V2L8 6l4 4V7c3.31 0 6 2.69 6 6s-2.69 6-6 6-6-2.69-6-6H4c0 4.42 3.58 8 8 8s8-3.58 8-8-3.58-8-8-8Z";
+
+// Row actions mirror the backend transition policy (Step 9): only the generic
+// suspend / restore transitions the API accepts are shown. ``pending`` agencies
+// are activated/rejected exclusively through the application approval workflow
+// below, ``deleted`` is terminal; neither exposes a status action here.
+const AGENCY_ROW_STATUS_ACTIONS: Record<
+  string,
+  Array<{ titleKey: string; tone: "neutral" | "primary"; next: "active" | "suspended"; icon: string }>
+> = {
+  active: [{ titleKey: "common_deactivate", tone: "neutral", next: "suspended", icon: AGENCY_ICON_SUSPEND }],
+  suspended: [{ titleKey: "common_restore", tone: "primary", next: "active", icon: AGENCY_ICON_RESTORE }],
+};
+
+function extractApiErrorMessage(error: unknown): string | null {
+  if (error instanceof Error && error.message.trim()) return error.message.trim();
+  if (typeof error === "string" && error.trim()) return error.trim();
+  return null;
+}
+
 function AdminAgencies() {
   const { t } = useLanguage();
   const nav = useMemo(() => adminNav(t), [t]);
@@ -290,7 +329,7 @@ function AdminAgencies() {
   const [packageCounts, setPackageCounts] = useState<Record<number, number>>({});
   const [acting, setActing] = useState(false);
   const [query, setQuery] = useState("");
-  const [filter, setFilter] = useState<"all" | "active" | "inactive" | "pending" | "has_packages" | "no_packages">("all");
+  const [filter, setFilter] = useState<"all" | "active" | "suspended" | "pending" | "rejected" | "deleted" | "has_packages" | "no_packages">("all");
   const [sort, setSort] = useState<"az" | "za">("az");
   const [notice, setNotice] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
@@ -298,7 +337,7 @@ function AdminAgencies() {
     try {
       setLoading(true);
       const [ags, apps, pkgs] = await Promise.all([
-        api.agencies.getAll(0, 2000).catch(() => []),
+        api.agencies.getAllAdmin(0, 2000).catch(() => []),
         api.agencies.listApplications("pending_verification").catch(() => []),
         (async () => {
           const all: import("@/lib/api").Package[] = [];
@@ -349,8 +388,10 @@ function AdminAgencies() {
       const status = (a.status || "").toLowerCase();
       const pkgCount = packageCounts[a.id] || 0;
       if (filter === "active") return status === "active";
-      if (filter === "inactive") return status === "inactive";
-      if (filter === "pending") return pendingAgencyIds.has(a.id);
+      if (filter === "suspended") return status === "suspended";
+      if (filter === "pending") return status === "pending";
+      if (filter === "rejected") return status === "rejected";
+      if (filter === "deleted") return status === "deleted";
       if (filter === "has_packages") return pkgCount > 0;
       if (filter === "no_packages") return pkgCount === 0;
       return true;
@@ -363,16 +404,16 @@ function AdminAgencies() {
       return 0;
     });
     return out;
-  }, [filter, items, packageCounts, pendingAgencyIds, query, sort]);
+  }, [filter, items, packageCounts, query, sort]);
 
-  const handleSetStatus = async (agencyId: number, status: "active" | "inactive") => {
+  const handleSetStatus = async (agencyId: number, status: "active" | "suspended") => {
     setActing(true);
     try {
       const updated = await api.agencies.update(agencyId, { status });
       setItems((prev) => prev.map((a) => (a.id === agencyId ? updated : a)));
       setNotice({ type: "success", text: t("common_notice_updated_successfully") });
-    } catch {
-      setNotice({ type: "error", text: t("admin_agency_action_failed") });
+    } catch (error) {
+      setNotice({ type: "error", text: extractApiErrorMessage(error) || t("admin_agency_action_failed") });
     } finally {
       setActing(false);
     }
@@ -413,8 +454,8 @@ function AdminAgencies() {
       await api.agencies.delete(agencyId);
       await load();
       setNotice({ type: "success", text: t("common_notice_deleted") });
-    } catch {
-      setNotice({ type: "error", text: t("admin_agency_action_failed") });
+    } catch (error) {
+      setNotice({ type: "error", text: extractApiErrorMessage(error) || t("admin_agency_action_failed") });
     } finally {
       setActing(false);
     }
@@ -457,8 +498,10 @@ function AdminAgencies() {
               >
                 <option value="all">{t("admin_agency_filter_all")}</option>
                 <option value="active">{t("admin_agency_filter_active")}</option>
-                <option value="inactive">{t("admin_agency_filter_inactive")}</option>
+                <option value="suspended">{t("admin_agency_filter_suspended")}</option>
                 <option value="pending">{t("admin_agency_filter_pending")}</option>
+                <option value="rejected">{t("admin_agency_filter_rejected")}</option>
+                <option value="deleted">{t("admin_agency_filter_deleted")}</option>
                 <option value="has_packages">{t("admin_agency_filter_has_packages")}</option>
                 <option value="no_packages">{t("admin_agency_filter_no_packages")}</option>
               </select>
@@ -498,13 +541,9 @@ function AdminAgencies() {
               </thead>
               <tbody className="divide-y divide-gray-50">
                 {filtered.map((a) => {
-                  const status = (a.status || "inactive").toLowerCase();
-                  const statusLabel =
-                    status === "active"
-                      ? t("admin_agency_filter_active")
-                      : status === "inactive"
-                        ? t("admin_agency_filter_inactive")
-                        : status;
+                  const status = (a.status || "suspended").toLowerCase();
+                  const statusLabel = t(AGENCY_STATUS_LABEL_KEYS[status] || status);
+                  const badgeClass = AGENCY_STATUS_BADGE_CLASSES[status] || "bg-gray-100 text-gray-700";
                   const pkgCount = packageCounts[a.id] || 0;
                   const pending = pendingAgencyIds.has(a.id);
                   return (
@@ -515,7 +554,7 @@ function AdminAgencies() {
                       </td>
                       <td className="px-10 py-6">
                         <div className="flex flex-wrap gap-2">
-                          <span className={`text-xs font-black px-3 py-1 rounded-full ${status === "active" ? "bg-green-50 text-green-700" : "bg-gray-100 text-gray-700"}`}>
+                          <span className={`text-xs font-black px-3 py-1 rounded-full ${badgeClass}`}>
                             {statusLabel}
                           </span>
                           {pending ? (
@@ -538,18 +577,22 @@ function AdminAgencies() {
                           >
                             <Icon d="M12 5c4.5 0 8.27 2.74 10 7-1.73 4.26-5.5 7-10 7S3.73 16.26 2 12c1.73-4.26 5.5-7 10-7Zm0 2c-3.3 0-6.2 1.86-7.74 5 1.54 3.14 4.44 5 7.74 5s6.2-1.86 7.74-5C18.2 8.86 15.3 7 12 7Zm0 2.5A2.5 2.5 0 1 1 9.5 12 2.5 2.5 0 0 1 12 9.5Z" />
                           </Link>
-                          {status !== "active" ? (
-                            <ActionIconButton title={t("common_activate")} tone="primary" disabled={acting} onClick={() => void handleSetStatus(a.id, "active")}>
-                              <Icon d="M9.55 16.2 4.8 11.45l1.4-1.4 3.35 3.35 8.25-8.25 1.4 1.4-9.65 9.65Z" />
+                          {(AGENCY_ROW_STATUS_ACTIONS[status] || []).map((action) => (
+                            <ActionIconButton
+                              key={action.next}
+                              title={t(action.titleKey)}
+                              tone={action.tone}
+                              disabled={acting}
+                              onClick={() => void handleSetStatus(a.id, action.next)}
+                            >
+                              <Icon d={action.icon} />
                             </ActionIconButton>
-                          ) : (
-                            <ActionIconButton title={t("common_deactivate")} disabled={acting} onClick={() => void handleSetStatus(a.id, "inactive")}>
-                              <Icon d="M6 6h12v12H6V6Zm2 2v8h8V8H8Z" />
+                          ))}
+                          {status !== "deleted" ? (
+                            <ActionIconButton title={t("admin_action_delete_agency")} tone="danger" disabled={acting} onClick={() => void handleDeleteAgency(a.id)}>
+                              <Icon d="M9 3h6l1 2h4v2H4V5h4l1-2Zm1 6h2v9h-2V9Zm4 0h2v9h-2V9Z" />
                             </ActionIconButton>
-                          )}
-                          <ActionIconButton title={t("admin_action_delete_agency")} tone="danger" disabled={acting} onClick={() => void handleDeleteAgency(a.id)}>
-                            <Icon d="M9 3h6l1 2h4v2H4V5h4l1-2Zm1 6h2v9h-2V9Zm4 0h2v9h-2V9Z" />
-                          </ActionIconButton>
+                          ) : null}
                         </div>
                       </td>
                     </tr>
@@ -2759,7 +2802,7 @@ function AdminReports() {
           };
           const [users, agencies, packages, bookings, tripReqs, tripOffers, tripBookings] = await Promise.all([
             fetchUsers(),
-            api.agencies.getAll().catch(() => []),
+            api.agencies.getAllAdmin(0, 2000).catch(() => []),
             fetchPackages(),
             api.bookings.getAll().catch(() => []),
             (api.tripMarketplace as any).adminListRequests?.().catch(() => []) ?? Promise.resolve([]),

@@ -14,6 +14,7 @@ from sqlalchemy.orm.attributes import set_committed_value
 
 from .. import database, models, schemas
 from ..deps import get_current_user, require_roles
+from ..privacy import is_anonymized_user
 from ..utils import as_utc as _as_utc
 
 
@@ -2264,6 +2265,8 @@ def _require_booking_access(user: models.User, booking: models.TripBooking) -> N
 def _actor_name(user: Optional[models.User]) -> Optional[str]:
     if not user:
         return None
+    if is_anonymized_user(user):
+        return None
     for attr in ("display_name", "full_name", "email"):
         v = getattr(user, attr, None)
         if v:
@@ -2291,7 +2294,7 @@ def _agreement_from_booking(db: Session, booking: models.TripBooking) -> schemas
         customer={
             "user_id": booking.user_id,
             "display_name": _actor_name(cust),
-            "email": getattr(cust, "email", None),
+            "email": None if is_anonymized_user(cust) else getattr(cust, "email", None),
         } if cust else None,
         agency={
             "agency_id": booking.agency_id,
@@ -2313,6 +2316,41 @@ def _agreement_from_booking(db: Session, booking: models.TripBooking) -> schemas
         accepted_at=booking.accepted_at,
         booking_created_at=booking.created_at,
     )
+
+
+def _redact_agreement_snapshot_customer(
+    snapshot: Optional[dict], customer: Optional[models.User]
+) -> Optional[dict]:
+    """Suppress an embedded customer identity in a parsed agreement snapshot.
+
+    Read-path only: ``snapshot`` is the freshly parsed copy produced by
+    ``json.loads(booking.agreement_snapshot)``, never the stored column string, so
+    the historical record on the booking is left untouched.
+
+    Redaction is fail-closed. It applies when the resolved ``customer`` is
+    anonymized, and also when the customer row cannot be resolved at all while the
+    snapshot still embeds a customer identity (a non-null ``user_id``) whose live
+    status cannot be verified. In both cases only ``email`` and ``display_name``
+    are cleared; the pseudonymous ``user_id`` and every other agreement field
+    (including all agency information) are preserved. A snapshot with no embedded
+    customer identity, or one belonging to a normal (present, non-anonymized)
+    customer, is returned unchanged.
+    """
+    if not isinstance(snapshot, dict):
+        return snapshot
+    customer_block = snapshot.get("customer")
+    if not isinstance(customer_block, dict):
+        return snapshot
+    if customer is None:
+        if customer_block.get("user_id") is None:
+            return snapshot
+    elif not is_anonymized_user(customer):
+        return snapshot
+    if "email" in customer_block:
+        customer_block["email"] = None
+    if "display_name" in customer_block:
+        customer_block["display_name"] = None
+    return snapshot
 
 
 def _load_user_display_names(db: Session, user_ids) -> dict:
@@ -2496,6 +2534,13 @@ def get_trip_booking_workspace(
             agreement_snapshot_dict = json.loads(booking.agreement_snapshot)
         except Exception:
             agreement_snapshot_dict = None
+        if agreement_snapshot_dict is not None:
+            customer = (
+                db.query(models.User).filter(models.User.id == booking.user_id).first()
+                if getattr(booking, "user_id", None) is not None
+                else None
+            )
+            _redact_agreement_snapshot_customer(agreement_snapshot_dict, customer)
 
     db.commit()
 

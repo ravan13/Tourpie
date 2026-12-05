@@ -8,6 +8,7 @@ import re
 
 from .. import models, schemas, database
 from ..deps import get_current_user, get_optional_user
+from ..privacy import is_anonymized_user
 
 router = APIRouter()
 
@@ -25,6 +26,21 @@ def _role_value(user: models.User | None) -> str:
     if not user:
         return "guest"
     return user.role.value if hasattr(user.role, "value") else str(user.role)
+
+def _public_author(user: models.User | None) -> schemas.UserPublic | None:
+    """Sanitize a community author for a response.
+
+    Read-path only: the author is rendered as a ``UserPublic`` on the response
+    object; no stored post, comment or user record is modified. An anonymized
+    author's ``full_name`` and ``avatar_url`` are suppressed (the pseudonymous
+    ``id`` is preserved), following ``app.privacy.is_anonymized_user``. A missing
+    author resolves to ``None`` so existing safe behavior is unchanged.
+    """
+    if user is None:
+        return None
+    if is_anonymized_user(user):
+        return schemas.UserPublic(id=user.id, full_name=None, avatar_url=None)
+    return schemas.UserPublic.model_validate(user)
 
 def _safe_text(value: str | None) -> str:
     return (value or "").strip()
@@ -144,7 +160,7 @@ def list_posts(
 
     for p in posts:
         _format_post(p)
-        p.user = schemas.UserPublic.model_validate(p.user) if p.user else None
+        p.user = _public_author(p.user)
         setattr(p, "liked", p.id in liked_ids)
         setattr(p, "bookmarked", p.id in bookmarked_ids)
 
@@ -204,6 +220,7 @@ def create_post(
         db.commit()
 
     _format_post(post)
+    post.user = _public_author(post.user)
     setattr(post, "liked", False)
     setattr(post, "bookmarked", False)
     return post
@@ -237,7 +254,7 @@ def get_post(
 
     _format_post(post)
     if post.user:
-        post.user = schemas.UserPublic.model_validate(post.user)
+        post.user = _public_author(post.user)
 
     if user:
         liked = (
@@ -316,6 +333,7 @@ def update_post(
     db.commit()
     db.refresh(post)
     _format_post(post)
+    post.user = _public_author(post.user)
     return post
 
 @router.delete("/posts/{post_id}")
@@ -360,6 +378,7 @@ def toggle_like(
     db.commit()
     db.refresh(post)
     _format_post(post)
+    post.user = _public_author(post.user)
     setattr(post, "liked", liked)
     return post
 
@@ -387,6 +406,7 @@ def toggle_bookmark(
     db.commit()
     db.refresh(post)
     _format_post(post)
+    post.user = _public_author(post.user)
     setattr(post, "bookmarked", bookmarked)
     return post
 
@@ -452,7 +472,7 @@ def list_comments(
             query = query.filter(models.CommunityComment.is_hidden.is_(False)).filter(approved)
     rows = query.offset(skip).limit(limit).all()
     for c in rows:
-        c.user = schemas.UserPublic.model_validate(c.user) if c.user else None
+        c.user = _public_author(c.user)
     return rows
 
 @router.post("/posts/{post_id}/comments", response_model=schemas.CommunityComment)
@@ -497,7 +517,7 @@ def create_comment(
         )
         db.commit()
 
-    comment.user = schemas.UserPublic.model_validate(user)
+    comment.user = _public_author(user)
     return comment
 
 @router.put("/comments/{comment_id}", response_model=schemas.CommunityComment)

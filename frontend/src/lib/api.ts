@@ -1132,6 +1132,13 @@ export interface TripRequestAgencyMatch {
   } | null;
 }
 
+export type UploadPurpose = "booking_document" | "agency_media";
+
+export interface UploadedFile {
+  url: string;
+  file_url: string;
+}
+
 export const api = {
   packages: {
     count: (): Promise<{ total: number }> => fetchApi(`/packages/count`),
@@ -1892,5 +1899,15 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ content }),
       }),
+  },
+  uploads: {
+    // Generic multipart upload. ``purpose`` selects the fixed server-side policy
+    // (type/size/visibility); the client never chooses visibility.
+    file: (file: File, purpose: UploadPurpose): Promise<UploadedFile> => {
+      const body = new FormData();
+      body.append("file", file);
+      body.append("purpose", purpose);
+      return fetchApi(`/uploads/file`, { method: "POST", body, headers: {} });
+    },
   },
 };

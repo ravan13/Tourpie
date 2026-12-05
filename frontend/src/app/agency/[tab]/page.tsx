@@ -989,28 +989,11 @@ function BookingWorkspaceModal({
     try {
       setDocUploading(true);
       setDocError(null);
-      let file_url = "";
-      try {
-        const form = new FormData();
-        form.append("file", docFile);
-        const token = getStoredToken();
-        const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
-        const uploadRes = await fetch("/api/v1/uploads/file", { method: "POST", body: form, headers });
-        if (uploadRes.ok) {
-          const json = (await uploadRes.json().catch(() => null)) as any;
-          if (json?.url) file_url = json.url;
-          else if (json?.file_url) file_url = json.file_url;
-        }
-      } catch {
-        /* noop */
-      }
-      if (!file_url) {
-        file_url = `https://coresg-normal.trae.ai/api/ide/v1/text_to_image?prompt=${encodeURIComponent(`${docCategory} document placeholder for ${b.title}`)}&image_size=square`;
-      }
+      const uploaded = await api.uploads.file(docFile, "booking_document");
       await api.tripMarketplace.uploadBookingDocument(rawTripId, {
         document_type: docCategory,
         filename: docFile.name,
-        file_url,
+        file_url: uploaded.file_url || uploaded.url,
         note: docNote.trim() || null,
       });
       setDocFile(null);
@@ -1043,27 +1026,11 @@ function BookingWorkspaceModal({
       void (async () => {
         try {
           setDocUploading(true);
-          let file_url = "";
-          try {
-            const form = new FormData();
-            form.append("file", f);
-            const token = getStoredToken();
-            const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
-            const uploadRes = await fetch("/api/v1/uploads/file", { method: "POST", body: form, headers });
-            if (uploadRes.ok) {
-              const json = (await uploadRes.json().catch(() => null)) as any;
-              file_url = json?.url || json?.file_url || "";
-            }
-          } catch {
-            /* noop */
-          }
-          if (!file_url) {
-            file_url = `https://coresg-normal.trae.ai/api/ide/v1/text_to_image?prompt=${encodeURIComponent(`Replacement document for ${b.title}`)}&image_size=square`;
-          }
+          const uploaded = await api.uploads.file(f, "booking_document");
           await api.tripMarketplace.uploadBookingDocument(rawTripId, {
             document_type: (data?.documents.find((d) => d.id === docId)?.document_type as any) || "Other",
             filename: f.name,
-            file_url,
+            file_url: uploaded.file_url || uploaded.url,
             note: `Replacement for doc #${docId}`,
           });
           onRefreshWorkspace();
@@ -3579,35 +3546,14 @@ function AgencySettings({ agencyId }: { agencyId: number }) {
     }
     setMediaBusy(kind);
     try {
-      const token = getStoredToken();
-      const fd = new FormData();
-      fd.append("file", file);
-      let url = "";
-      try {
-        const res = await fetch(`${(api as any).baseUrl || "/api/v1"}/uploads/file`, {
-          method: "POST",
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
-          body: fd,
-        });
-        if (res.ok) {
-          const j = await res.json().catch(() => ({}));
-          url = j.file_url || j.url || "";
-        }
-      } catch {
-        /* ignore */
-      }
-      if (!url) {
-        url = `https://coresg-normal.trae.ai/api/ide/v1/text_to_image?prompt=${encodeURIComponent(
-          kind === "logo"
-            ? `${form.name || "travel agency"} premium minimalist logo, vector, flat design`
-            : kind === "cover"
-            ? `luxury travel destination cover photo for ${form.name || "tour agency"} premium photo cinematic`
-            : `${form.name || "tour agency"} destination photo premium travel photography`,
-        )}&image_size=${kind === "logo" ? "square" : kind === "cover" ? "landscape_16_9" : "landscape_4_3"}`;
-      }
+      const uploaded = await api.uploads.file(file, "agency_media");
+      const url = uploaded.file_url || uploaded.url;
+      if (!url) throw new Error("Upload failed. Please try again.");
       if (kind === "logo") setLogoUrl(url);
       else if (kind === "cover") setCoverUrl(url);
       else setGallery((p) => [...p, url]);
+    } catch (e) {
+      alert(e instanceof Error ? e.message : "Upload failed. Please try again.");
     } finally {
       setMediaBusy(null);
     }

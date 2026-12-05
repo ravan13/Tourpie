@@ -112,7 +112,7 @@ export default function AgencyOverviewPage() {
       ] = await Promise.all([
         api.agencies.getStats(agencyId).catch(() => null),
         api.agencies.getAnalytics(agencyId).catch(() => null),
-        api.agencies.getOne(agencyId).catch(() => null),
+        api.agencies.getMine().catch(() => null),
         api.notifications.list().catch(() => [] as Notification[]),
         api.agencies.getReviews(agencyId).catch(() => [] as AgencyReviewItem[]),
         api.tripMarketplace.listMyBookings(null).catch(() => [] as TripBooking[]),

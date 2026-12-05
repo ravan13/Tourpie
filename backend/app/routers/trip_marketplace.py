@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import set_committed_value
 
 from .. import database, models, schemas
-from ..deps import get_current_user, require_roles
+from ..deps import _normalize_agency_status, get_current_user, require_approved_agency, require_roles
 from ..privacy import is_anonymized_user
 from ..utils import as_utc as _as_utc
 
@@ -294,19 +294,35 @@ def _require_user_owns_request(user: models.User, row: models.TripRequest) -> No
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
 
 
-def _require_agency_access(user: models.User) -> int:
-    if user.role != models.UserRole.AGENCY:
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
-    agency_id = user.agency_id
-    if not isinstance(agency_id, int):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency not linked")
-    return agency_id
+def _require_agency_access(db: Session, user: models.User) -> int:
+    """Resolve the caller's own *active* agency and return its id.
+
+    Delegates to the shared ``require_approved_agency`` dependency, so the caller
+    must hold the ``agency`` role, be linked to an existing agency it owns, and
+    that agency's canonical status must be ``active``. ``pending`` / ``rejected``
+    / ``suspended`` / ``deleted`` agencies, a caller with no agency link, and a
+    mismatched agency are all denied with the shared HTTP 403. The agency is
+    resolved from the database; any client-supplied agency id is never consulted.
+    """
+    return require_approved_agency(user=user, db=db).id
 
 
 def _agency_is_matchable(agency: models.Agency) -> bool:
-    if _normalize(getattr(agency, "status", None)) != "approved":
+    """Whether an agency may be matched to custom trip requests.
+
+    An agency is matchable only when the record exists, its status normalizes to
+    the canonical ``active`` value and custom trip requests are explicitly
+    enabled. Every other status (``pending``, ``rejected``, ``suspended``,
+    ``deleted``, the legacy ``approved`` synonym) or a disabled/unknown flag
+    returns ``False``. Status normalization is delegated to
+    ``deps._normalize_agency_status`` so this check never re-implements the
+    vocabulary.
+    """
+    if agency is None:
         return False
-    if not bool(getattr(agency, "custom_trip_requests_enabled", False)):
+    if _normalize_agency_status(getattr(agency, "status", None)) != models.AgencyStatus.ACTIVE.value:
+        return False
+    if getattr(agency, "custom_trip_requests_enabled", False) is not True:
         return False
     return True
 
@@ -1026,7 +1042,7 @@ def get_trip_request(
     if user.role == models.UserRole.USER:
         _require_user_owns_request(user, row)
     elif user.role == models.UserRole.AGENCY:
-        agency_id = _require_agency_access(user)
+        agency_id = _require_agency_access(db, user)
         allowed = (
             db.query(models.TripRequestAgencyMatch)
             .filter(models.TripRequestAgencyMatch.trip_request_id == row.id)
@@ -1358,7 +1374,7 @@ def get_trip_offer(
     if user.role == models.UserRole.USER:
         _require_user_owns_request(user, req)
     elif user.role == models.UserRole.AGENCY:
-        agency_id = _require_agency_access(user)
+        agency_id = _require_agency_access(db, user)
         if offer.agency_id != agency_id:
             raise HTTPException(status_code=403, detail="Not allowed")
     elif user.role != models.UserRole.ADMIN:
@@ -1643,7 +1659,7 @@ def list_agency_incoming_requests(
     user: models.User = Depends(get_current_user),
     _: dict = Depends(require_roles("agency")),
 ):
-    agency_id = _require_agency_access(user)
+    agency_id = _require_agency_access(db, user)
     match_rows = (
         db.query(models.TripRequestAgencyMatch)
         .filter(models.TripRequestAgencyMatch.agency_id == agency_id)
@@ -1672,7 +1688,7 @@ def get_agency_trip_request_match(
     user: models.User = Depends(get_current_user),
     _: dict = Depends(require_roles("agency")),
 ):
-    agency_id = _require_agency_access(user)
+    agency_id = _require_agency_access(db, user)
     match_row = (
         db.query(models.TripRequestAgencyMatch)
         .filter(models.TripRequestAgencyMatch.trip_request_id == trip_request_id)
@@ -1691,7 +1707,7 @@ def mark_agency_trip_request_viewed(
     user: models.User = Depends(get_current_user),
     _: dict = Depends(require_roles("agency")),
 ):
-    agency_id = _require_agency_access(user)
+    agency_id = _require_agency_access(db, user)
     match_row = (
         db.query(models.TripRequestAgencyMatch)
         .filter(models.TripRequestAgencyMatch.trip_request_id == trip_request_id)
@@ -1718,7 +1734,7 @@ def mark_agency_trip_request_interested(
     user: models.User = Depends(get_current_user),
     _: dict = Depends(require_roles("agency")),
 ):
-    agency_id = _require_agency_access(user)
+    agency_id = _require_agency_access(db, user)
     match_row = (
         db.query(models.TripRequestAgencyMatch)
         .filter(models.TripRequestAgencyMatch.trip_request_id == trip_request_id)
@@ -1759,7 +1775,7 @@ def decline_trip_request(
     user: models.User = Depends(get_current_user),
     _: dict = Depends(require_roles("agency")),
 ):
-    agency_id = _require_agency_access(user)
+    agency_id = _require_agency_access(db, user)
     match_row = (
         db.query(models.TripRequestAgencyMatch)
         .filter(models.TripRequestAgencyMatch.trip_request_id == trip_request_id)
@@ -1875,7 +1891,7 @@ def list_agency_trip_request_offers(
     user: models.User = Depends(get_current_user),
     _: dict = Depends(require_roles("agency")),
 ):
-    agency_id = _require_agency_access(user)
+    agency_id = _require_agency_access(db, user)
     req = db.query(models.TripRequest).filter(models.TripRequest.id == trip_request_id).first()
     if not req:
         raise HTTPException(status_code=404, detail="Trip request not found")
@@ -1907,7 +1923,7 @@ def create_trip_offer(
     user: models.User = Depends(get_current_user),
     _: dict = Depends(require_roles("agency")),
 ):
-    agency_id = _require_agency_access(user)
+    agency_id = _require_agency_access(db, user)
     agency = db.query(models.Agency).filter(models.Agency.id == agency_id).first()
     if not agency or not _agency_is_matchable(agency):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency cannot submit offers")
@@ -1983,7 +1999,7 @@ def update_trip_offer(
     user: models.User = Depends(get_current_user),
     _: dict = Depends(require_roles("agency")),
 ):
-    agency_id = _require_agency_access(user)
+    agency_id = _require_agency_access(db, user)
     offer = db.query(models.TripOffer).filter(models.TripOffer.id == trip_offer_id).first()
     if not offer:
         raise HTTPException(status_code=404, detail="Offer not found")
@@ -2056,7 +2072,7 @@ def cancel_trip_offer(
     user: models.User = Depends(get_current_user),
     _: dict = Depends(require_roles("agency")),
 ):
-    agency_id = _require_agency_access(user)
+    agency_id = _require_agency_access(db, user)
     offer = db.query(models.TripOffer).filter(models.TripOffer.id == trip_offer_id).first()
     if not offer:
         raise HTTPException(status_code=404, detail="Offer not found")
@@ -2139,7 +2155,7 @@ def list_trip_offer_messages(
     if user.role == models.UserRole.USER:
         _require_user_owns_request(user, req)
     elif user.role == models.UserRole.AGENCY:
-        agency_id = _require_agency_access(user)
+        agency_id = _require_agency_access(db, user)
         if offer.agency_id != agency_id:
             raise HTTPException(status_code=403, detail="Not allowed")
     elif user.role != models.UserRole.ADMIN:
@@ -2179,7 +2195,7 @@ def send_trip_offer_message(
         sender_role = models.MessageSenderRole.USER
         recipient_user_ids = _agency_recipient_user_ids(db, offer.agency_id)
     elif user.role == models.UserRole.AGENCY:
-        agency_id = _require_agency_access(user)
+        agency_id = _require_agency_access(db, user)
         if offer.agency_id != agency_id:
             raise HTTPException(status_code=403, detail="Not allowed")
         sender_role = models.MessageSenderRole.AGENCY
@@ -2251,14 +2267,26 @@ def _role_value(user: Optional[models.User]) -> Optional[str]:
     return getattr(role, "value", role)
 
 
-def _require_booking_access(user: models.User, booking: models.TripBooking) -> None:
-    role_value = getattr(user.role, "value", user.role) if user.role else None
+def _require_booking_access(db: Session, user: models.User, booking: models.TripBooking) -> None:
+    """Authorize access to a trip booking.
+
+    Admins keep unrestricted access and a customer keeps access to its own
+    booking. An agency caller is authorized only when it owns an *active* agency
+    (resolved through the shared ``require_approved_agency`` dependency, so
+    ``pending`` / ``rejected`` / ``suspended`` / ``deleted`` / missing / mismatched
+    agencies are denied) and that agency is the booking's agency, verified through
+    the authoritative ``trip_bookings.agency_id`` relationship. Any client-supplied
+    agency id is ignored.
+    """
+    role_value = _role_value(user)
     if role_value == "admin":
         return
     if getattr(user, "id", None) == getattr(booking, "user_id", None):
         return
-    if role_value == "agency" and getattr(user, "agency_id", None) == getattr(booking, "agency_id", None):
-        return
+    if role_value == "agency":
+        agency = require_approved_agency(user=user, db=db)
+        if agency.id == getattr(booking, "agency_id", None):
+            return
     raise HTTPException(status_code=403, detail="Not allowed")
 
 
@@ -2401,7 +2429,7 @@ def list_my_trip_bookings(
     if role_value == "admin":
         pass
     elif role_value == "agency":
-        agency_id = _require_agency_access(user)
+        agency_id = _require_agency_access(db, user)
         q = q.filter(models.TripBooking.agency_id == agency_id)
     else:
         q = q.filter(models.TripBooking.user_id == user.id)
@@ -2423,7 +2451,7 @@ def get_trip_booking_workspace(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     _enrich_booking_summary(db, booking)
     req = db.query(models.TripRequest).filter(models.TripRequest.id == booking.trip_request_id).first()
     offer = db.query(models.TripOffer).filter(models.TripOffer.id == booking.trip_offer_id).first()
@@ -2567,7 +2595,7 @@ def get_trip_booking(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     _enrich_booking_summary(db, booking)
     db.commit()
     return booking
@@ -2582,7 +2610,7 @@ def get_trip_booking_agreement(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     return _agreement_from_booking(db, booking)
 
 
@@ -2596,7 +2624,7 @@ def set_trip_booking_status(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     role_value = _role_value(user)
     new_status = (body.status or "").strip().lower()
     if new_status not in TRIP_BOOKING_STATUSES:
@@ -2641,7 +2669,7 @@ def set_trip_booking_notes(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     booking.notes = body.notes
     db.add(booking)
     db.commit()
@@ -2660,7 +2688,7 @@ def list_trip_booking_documents(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     rows = (
         db.query(models.TripBookingDocument)
         .filter(models.TripBookingDocument.booking_id == booking.id)
@@ -2684,12 +2712,12 @@ def create_trip_booking_document(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     role_value = getattr(user.role, "value", user.role) if user.role else None
     if role_value != "agency" and role_value != "admin":
         raise HTTPException(status_code=403, detail="Only agency or admin can upload documents")
     if role_value == "agency":
-        agency_id = _require_agency_access(user)
+        agency_id = _require_agency_access(db, user)
         if booking.agency_id != agency_id:
             raise HTTPException(status_code=403, detail="Not allowed")
     file_url = _validate_document_file_url(body.file_url)
@@ -2733,7 +2761,7 @@ def set_trip_booking_document_status(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     doc = db.query(models.TripBookingDocument).filter(models.TripBookingDocument.id == document_id).filter(models.TripBookingDocument.booking_id == booking.id).first()
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
@@ -2781,7 +2809,7 @@ def list_trip_booking_payments(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     rows = (
         db.query(models.TripBookingPaymentRecord)
         .filter(models.TripBookingPaymentRecord.booking_id == booking.id)
@@ -2801,7 +2829,7 @@ def upsert_trip_booking_payment(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     role_value = _role_value(user)
     payment = (
         db.query(models.TripBookingPaymentRecord)
@@ -2901,7 +2929,7 @@ def list_trip_booking_checklist(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     return (
         db.query(models.TripBookingChecklistItem)
         .filter(models.TripBookingChecklistItem.booking_id == booking.id)
@@ -2920,7 +2948,7 @@ def update_trip_booking_checklist(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     role_value = getattr(user.role, "value", user.role) if user.role else None
     item = (
         db.query(models.TripBookingChecklistItem)
@@ -2940,7 +2968,7 @@ def update_trip_booking_checklist(
         if role_value not in ("agency", "admin"):
             raise HTTPException(status_code=403, detail="Only agency/admin can set recommended")
         if role_value == "agency":
-            agency_id = _require_agency_access(user)
+            agency_id = _require_agency_access(db, user)
             if booking.agency_id != agency_id:
                 raise HTTPException(status_code=403, detail="Not allowed")
         item.is_recommended = bool(body.is_recommended)
@@ -2969,7 +2997,7 @@ def add_trip_booking_checklist_item(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     label = body.label.strip()
     if not label:
         raise HTTPException(status_code=400, detail="label required")
@@ -3007,7 +3035,7 @@ def list_trip_booking_messages(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     rows = (
         db.query(models.TripBookingMessage)
         .filter(models.TripBookingMessage.booking_id == booking.id)
@@ -3040,7 +3068,7 @@ def send_trip_booking_message(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     content = (body.content or "").strip()
     if not content:
         raise HTTPException(status_code=400, detail="content required")
@@ -3085,7 +3113,7 @@ def get_trip_booking_review(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     rv = (
         db.query(models.TripBookingReview)
         .filter(models.TripBookingReview.booking_id == booking.id)
@@ -3109,7 +3137,7 @@ def submit_trip_booking_review(
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    _require_booking_access(user, booking)
+    _require_booking_access(db, user, booking)
     if booking.user_id != user.id:
         raise HTTPException(status_code=403, detail="Not allowed")
     existing = (
@@ -3164,7 +3192,7 @@ def agency_respond_trip_booking_review(
     user: models.User = Depends(get_current_user),
     _: dict = Depends(require_roles("agency")),
 ):
-    agency_id = _require_agency_access(user)
+    agency_id = _require_agency_access(db, user)
     booking = db.query(models.TripBooking).filter(models.TripBooking.id == trip_booking_id).first()
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")

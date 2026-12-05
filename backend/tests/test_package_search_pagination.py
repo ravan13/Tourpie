@@ -74,6 +74,8 @@ class _Base(unittest.TestCase):
         )
         self.db = self.Session()
         self.counter = _StatementCounter(self.engine)
+        # Public packages must belong to an active agency to be discoverable.
+        self.agency = self._agency("Public")
 
     def tearDown(self):
         self.counter.close()
@@ -100,6 +102,8 @@ class _Base(unittest.TestCase):
         end_date=None,
         agency=None,
     ):
+        if agency is None:
+            agency = self.agency
         pkg = models.Package(
             title=title,
             description="d",

@@ -1,7 +1,7 @@
 from pydantic import BaseModel, EmailStr, field_validator
 from typing import Dict, List, Optional, Literal
 from datetime import datetime, date
-from .models import UserRole, AgencyApplicationStatus, NotificationType, MessageSenderRole
+from .models import UserRole, AgencyApplicationStatus, NotificationType, MessageSenderRole, AgencyStatus, AgencySubscriptionStatus
 import json
 
 # User Schemas
@@ -163,7 +163,17 @@ class AgencyBase(BaseModel):
 class AgencyCreate(AgencyBase):
     pass
 
-class AgencyUpdate(BaseModel):
+class AgencySelfUpdate(BaseModel):
+    """Agency-editable profile / onboarding fields for ``PUT /agencies/{agency_id}``.
+
+    Deliberately excludes the privileged administrative fields (``status``,
+    ``subscription_status``, ``custom_trip_requests_enabled``), the system-managed
+    fields (``id``, ``created_at``) and ownership info. An agency user submitting a
+    self-service payload is validated against this schema; if any forbidden field
+    is present the update handler rejects it with an explicit HTTP 403 rather than
+    silently writing the change to the database.
+    """
+
     name: Optional[str] = None
     description: Optional[str] = None
     website: Optional[str] = None
@@ -172,11 +182,54 @@ class AgencyUpdate(BaseModel):
     country: Optional[str] = None
     office_address: Optional[str] = None
     tax_vat_info: Optional[str] = None
+    countries_served: Optional[str] = None
+    cities_served: Optional[str] = None
+
+
+class AgencyAdminUpdate(AgencySelfUpdate):
+    """Administrative superset for ``PUT /agencies/{agency_id}`` used by admins.
+
+    Only explicitly enumerated administrative fields may change; the schema has no
+    catch-all, so arbitrary model attributes (``id``, ``created_at``, ...) still
+    cannot be mass-assigned. ``status`` and ``subscription_status`` are constrained
+    to the canonical vocabularies declared on the models (``AgencyStatus`` /
+    ``AgencySubscriptionStatus``): an explicitly supplied ``null``, empty or
+    non-canonical value is rejected, while an omitted field is left untouched.
+
+    ``AgencyUpdate`` inherits these validators unchanged.
+    """
+
     status: Optional[str] = None
     subscription_status: Optional[str] = None
     custom_trip_requests_enabled: Optional[bool] = None
-    countries_served: Optional[str] = None
-    cities_served: Optional[str] = None
+
+    @field_validator("status")
+    @classmethod
+    def _validate_status(cls, value: Optional[str]) -> str:
+        allowed = sorted(member.value for member in AgencyStatus)
+        if not isinstance(value, str) or value not in allowed:
+            raise ValueError("status must be one of: " + ", ".join(allowed))
+        return value
+
+    @field_validator("subscription_status")
+    @classmethod
+    def _validate_subscription_status(cls, value: Optional[str]) -> str:
+        allowed = sorted(member.value for member in AgencySubscriptionStatus)
+        if not isinstance(value, str) or value not in allowed:
+            raise ValueError("subscription_status must be one of: " + ", ".join(allowed))
+        return value
+
+
+class AgencyUpdate(AgencyAdminUpdate):
+    """Backwards-compatible request body for ``PUT /agencies/{agency_id}``.
+
+    Kept as the union of the self-service and administrative fields so existing API
+    consumers keep working (the agency profile save sends profile fields, the admin
+    UI sends ``status``). The role split is enforced in
+    ``agencies.update_agency``: an agency user is validated against
+    :class:`AgencySelfUpdate` and rejected on privileged fields, an admin against
+    :class:`AgencyAdminUpdate`.
+    """
 
 class Agency(AgencyBase):
     id: int
@@ -187,6 +240,29 @@ class Agency(AgencyBase):
     status: Optional[str] = None
     subscription_status: Optional[str] = None
     custom_trip_requests_enabled: Optional[bool] = None
+    countries_served: Optional[str] = None
+    cities_served: Optional[str] = None
+
+    class Config:
+        from_attributes = True
+
+class AgencyPublic(AgencyBase):
+    """Anonymous-safe projection of an agency.
+
+    Used by the public ``GET /agencies/`` and ``GET /agencies/{id}`` endpoints,
+    which only ever return ``active`` agencies. It deliberately omits the
+    internal / business fields (``tax_vat_info``, ``subscription_status``,
+    ``custom_trip_requests_enabled``) so they can never be serialized to an
+    unauthenticated caller. Fields kept here are exactly those an existing public
+    UI feature renders (name, description, website, contact email/phone, country,
+    office address) plus the current status used for the "verified" badge.
+    """
+
+    id: int
+    phone_number: Optional[str] = None
+    country: Optional[str] = None
+    office_address: Optional[str] = None
+    status: Optional[str] = None
     countries_served: Optional[str] = None
     cities_served: Optional[str] = None
 

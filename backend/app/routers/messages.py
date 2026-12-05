@@ -1,25 +1,36 @@
 from fastapi import APIRouter, Depends, HTTPException, status
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 import datetime
 
 from .. import database, models, schemas
-from ..deps import get_current_user
+from ..deps import _role_value, get_current_user, require_approved_agency
 
 router = APIRouter()
 
-def _is_agency_user(user: models.User) -> bool:
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
-    return role_value == "agency" and bool(user.agency_id)
-
 def _is_regular_user(user: models.User) -> bool:
-    role_value = user.role.value if hasattr(user.role, "value") else user.role
-    return role_value == "user"
+    return _role_value(user) == models.UserRole.USER.value
 
-def _conversation_accessible(user: models.User, conv: models.Conversation) -> bool:
+def _is_agency_role(user: models.User) -> bool:
+    return _role_value(user) == models.UserRole.AGENCY.value
+
+def _require_agency_id(db: Session, user: models.User) -> int:
+    """Resolve the caller's own *active* agency id.
+
+    Delegates to the shared ``require_approved_agency`` dependency, so the caller
+    must hold the ``agency`` role, be linked to an existing agency it owns, and
+    that agency's canonical status must be ``active``. ``pending`` / ``rejected``
+    / ``suspended`` / ``deleted`` agencies, a caller with no agency link, and a
+    mismatched agency are all denied with the shared HTTP 403. The agency is
+    resolved from the database; any client-supplied agency id is never consulted.
+    """
+    return require_approved_agency(user=user, db=db).id
+
+def _conversation_accessible(db: Session, user: models.User, conv: models.Conversation) -> bool:
     if _is_regular_user(user):
         return conv.user_id == user.id
-    if _is_agency_user(user):
-        return conv.agency_id == user.agency_id
+    if _is_agency_role(user):
+        return conv.agency_id == _require_agency_id(db, user)
     return False
 
 def _notify_user(db: Session, user_id: int, title: str, body: str | None = None, link_url: str | None = None):
@@ -43,10 +54,11 @@ def list_conversations(user: models.User = Depends(get_current_user), db: Sessio
             .all()
         )
         return rows
-    if _is_agency_user(user):
+    if _is_agency_role(user):
+        agency_id = _require_agency_id(db, user)
         rows = (
             db.query(models.Conversation)
-            .filter(models.Conversation.agency_id == user.agency_id)
+            .filter(models.Conversation.agency_id == agency_id)
             .order_by(models.Conversation.updated_at.desc())
             .all()
         )
@@ -62,7 +74,16 @@ def create_conversation(
     if not _is_regular_user(user):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
 
-    agency = db.query(models.Agency).filter(models.Agency.id == body.agency_id).first()
+    # A customer may only open a conversation with a canonically ``active``
+    # agency. Non-active agencies (``pending`` / ``rejected`` / ``suspended`` /
+    # ``deleted``, or any unknown legacy value) are treated exactly like a
+    # missing agency so the response never reveals the agency's status.
+    agency = (
+        db.query(models.Agency)
+        .filter(models.Agency.id == body.agency_id)
+        .filter(func.lower(func.trim(models.Agency.status)) == models.AgencyStatus.ACTIVE.value)
+        .first()
+    )
     if not agency:
         raise HTTPException(status_code=404, detail="Agency not found")
 
@@ -97,7 +118,7 @@ def list_messages(
     db: Session = Depends(database.get_db),
 ):
     conv = db.query(models.Conversation).filter(models.Conversation.id == conversation_id).first()
-    if not conv or not _conversation_accessible(user, conv):
+    if not conv or not _conversation_accessible(db, user, conv):
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     msgs = (
@@ -116,12 +137,12 @@ def send_message(
     db: Session = Depends(database.get_db),
 ):
     conv = db.query(models.Conversation).filter(models.Conversation.id == conversation_id).first()
-    if not conv or not _conversation_accessible(user, conv):
+    if not conv or not _conversation_accessible(db, user, conv):
         raise HTTPException(status_code=404, detail="Conversation not found")
 
     if _is_regular_user(user):
         sender_role = models.MessageSenderRole.USER
-    elif _is_agency_user(user):
+    elif _is_agency_role(user):
         sender_role = models.MessageSenderRole.AGENCY
     else:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Forbidden")
@@ -137,7 +158,18 @@ def send_message(
     db.add(msg)
 
     if sender_role == models.MessageSenderRole.USER:
-        agency_user = db.query(models.User).filter(models.User.agency_id == conv.agency_id).order_by(models.User.id.asc()).first()
+        # Only notify an agency that is currently active. The single join keeps
+        # the recipient lookup at one statement and drops every user of a
+        # non-active agency, so a suspended / pending / rejected / deleted
+        # agency is never notified.
+        agency_user = (
+            db.query(models.User)
+            .join(models.Agency, models.Agency.id == models.User.agency_id)
+            .filter(models.User.agency_id == conv.agency_id)
+            .filter(func.lower(func.trim(models.Agency.status)) == models.AgencyStatus.ACTIVE.value)
+            .order_by(models.User.id.asc())
+            .first()
+        )
         if agency_user:
             _notify_user(
                 db,

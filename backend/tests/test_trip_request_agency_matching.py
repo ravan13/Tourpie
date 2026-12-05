@@ -104,7 +104,7 @@ def make_request(**overrides):
 def make_agency(aid, **overrides):
     data = {
         "id": aid,
-        "status": "approved",
+        "status": "active",
         "custom_trip_requests_enabled": True,
         "countries_served": ["Japan"],
         "cities_served": [],
@@ -123,7 +123,7 @@ class MatchingBehaviorTests(unittest.TestCase):
         a2 = make_agency(2, countries_served=["France"])         # needs package, covered
         a3 = make_agency(3, countries_served=["Spain"])          # needs package, not covered
         a4 = make_agency(4, countries_served=[], cities_served=[])  # no coverage => match
-        a5 = make_agency(5, status="pending")                    # not approved
+        a5 = make_agency(5, status="pending")                    # not active
         a6 = make_agency(6, custom_trip_requests_enabled=False)  # not enabled
 
         # Query order: agencies, package cover, availability.
@@ -197,6 +197,17 @@ class MatchingBehaviorTests(unittest.TestCase):
 
         self.assertEqual(ids(result), [1])
         self.assertEqual(db.query_calls, 2)
+
+    def test_legacy_approved_status_is_not_matchable(self):
+        # Migration 0007 normalizes the legacy 'approved' synonym to 'active'; an
+        # unconverted row must never be matched.
+        a1 = make_agency(1, status="approved", countries_served=[])
+        db = FakeDb([[a1], []])  # agencies only; nothing eligible -> no more queries
+
+        result = tm._match_request_to_agencies(db, make_request())
+
+        self.assertEqual(result, [])
+        self.assertEqual(db.query_calls, 1)
 
     def test_empty_agency_list(self):
         db = FakeDb([[]])

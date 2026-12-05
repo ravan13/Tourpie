@@ -1,7 +1,8 @@
 """Focused tests for agency router authorization (H-3 / H-4).
 
   POST /agencies/                -> authenticated admins only
-  GET  /agencies/{id}/stats      -> admins, or the agency that owns the id (403 otherwise)
+  GET  /agencies/{id}/stats      -> admins, or the owning agency when it is `active`
+                                    (403 for any other caller or status)
 
 Run with:
     backend/.venv/Scripts/python.exe tests/test_agency_authorization.py
@@ -69,7 +70,11 @@ class AgencyAuthorizationBase(unittest.TestCase):
 
     def seed_agency(self, name="Agency A"):
         self._seq += 1
-        agency = models.Agency(name=f"{name} {self._seq}", contact_email=f"a{self._seq}@example.com")
+        agency = models.Agency(
+            name=f"{name} {self._seq}",
+            contact_email=f"a{self._seq}@example.com",
+            status=models.AgencyStatus.ACTIVE.value,
+        )
         self.db.add(agency)
         self.db.commit()
         self.db.refresh(agency)
@@ -178,11 +183,13 @@ class AgencyStatsAuthorizationTests(AgencyAuthorizationBase):
             agencies.get_agency_stats(99999, db=self.db, user=admin)
         self.assert_http(ctx.exception, 404)
 
-    def test_owner_gets_404_for_missing_agency(self):
+    def test_owner_with_missing_agency_is_forbidden(self):
+        # An agency user whose agency row is gone is refused as unauthorized (403)
+        # rather than told the agency does not exist, so existence is not leaked.
         ghost = self.seed_user("ghost@example.com", models.UserRole.AGENCY, agency_id=99999)
         with self.assertRaises(HTTPException) as ctx:
             agencies.get_agency_stats(99999, db=self.db, user=ghost)
-        self.assert_http(ctx.exception, 404)
+        self.assert_http(ctx.exception, 403)
 
 
 if __name__ == "__main__":

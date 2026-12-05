@@ -1325,8 +1325,14 @@ export const api = {
   },
   agencies: {
     count: (): Promise<{ total: number }> => fetchApi(`/agencies/count`),
+    // Public endpoints: only active agencies, public schema (no admin-only fields).
     getAll: (skip = 0, limit = 100): Promise<Agency[]> => fetchApi(`/agencies/?skip=${skip}&limit=${limit}`),
     getOne: (id: number): Promise<Agency> => fetchApi(`/agencies/${id}`),
+    // Admin endpoints: require admin authorization, return all canonical statuses.
+    getAllAdmin: (skip = 0, limit = 100): Promise<Agency[]> => fetchApi(`/agencies/admin/?skip=${skip}&limit=${limit}`),
+    getOneAdmin: (id: number): Promise<Agency> => fetchApi(`/agencies/admin/${id}`),
+    // The calling agency's own record (any status) for self-service profile pages.
+    getMine: (): Promise<Agency> => fetchApi(`/agencies/me`),
     update: (id: number, data: Partial<Agency>): Promise<Agency> =>
       fetchApi(`/agencies/${id}`, { method: "PUT", body: JSON.stringify(data) }),
     delete: (id: number): Promise<{ message: string }> => fetchApi(`/agencies/${id}`, { method: "DELETE" }),

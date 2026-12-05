@@ -14,6 +14,13 @@ class AgencyApplicationStatus(enum.Enum):
     APPROVED = "approved"
     REJECTED = "rejected"
 
+class AgencyStatus(enum.Enum):
+    PENDING = "pending"
+    ACTIVE = "active"
+    REJECTED = "rejected"
+    SUSPENDED = "suspended"
+    DELETED = "deleted"
+
 class BookingStatus(str, enum.Enum):
     PENDING = "pending"
     ACCEPTED = "accepted"
@@ -140,7 +147,7 @@ class Agency(Base):
     country = Column(String, nullable=True)
     office_address = Column(String, nullable=True)
     tax_vat_info = Column(String, nullable=True)
-    status = Column(String, default="inactive")
+    status = Column(String, default=AgencyStatus.PENDING.value)
     subscription_status = Column(Enum(AgencySubscriptionStatus, native_enum=False), default=AgencySubscriptionStatus.TRIAL)
     custom_trip_requests_enabled = Column(Boolean, default=False)
     countries_served = Column(Text, nullable=True)

@@ -125,7 +125,11 @@ class AgencyAggregationBase(unittest.TestCase):
     # -- seeding ---------------------------------------------------------------
     def seed_agency(self, name="Agency"):
         self._seq += 1
-        agency = models.Agency(name=f"{name} {self._seq}", contact_email=f"a{self._seq}@example.com")
+        agency = models.Agency(
+            name=f"{name} {self._seq}",
+            contact_email=f"a{self._seq}@example.com",
+            status=models.AgencyStatus.ACTIVE.value,
+        )
         self.db.add(agency)
         self.db.commit()
         self.db.refresh(agency)

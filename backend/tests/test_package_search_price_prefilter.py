@@ -133,6 +133,8 @@ class _Base(unittest.TestCase):
         )
         self.db = self.Session()
         self.counter = _StatementCounter(self.engine)
+        # Public packages must belong to an active agency to be discoverable.
+        self.agency = self._agency("Public")
 
     def tearDown(self):
         self.counter.close()
@@ -140,6 +142,16 @@ class _Base(unittest.TestCase):
         self.engine.dispose()
 
     # --- helpers ---------------------------------------------------------
+    def _agency(self, name):
+        agency = models.Agency(
+            name=name,
+            description=f"{name} description",
+            contact_email=f"{name.lower()}@example.com",
+            status="active",
+        )
+        self.db.add(agency)
+        return agency
+
     def _package(
         self,
         title,
@@ -160,6 +172,7 @@ class _Base(unittest.TestCase):
             pricing_mode=pricing_mode,
             base_currency=base_currency,
             prices=prices,
+            agency=self.agency,
             start_date=None,
             end_date=None,
         )

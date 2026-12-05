@@ -5,6 +5,7 @@ from sqlalchemy import func
 import datetime
 
 from . import auth, database, models
+from .privacy import is_anonymized_user
 from .utils import as_utc
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="users/login")
@@ -41,6 +42,10 @@ def _load_user_from_payload(payload: dict, db: Session) -> models.User:
                 session.revoked_at = datetime.datetime.now(datetime.timezone.utc)
                 db.commit()
                 raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
+    # An anonymized (deleted) account is permanently closed and can never resolve
+    # to an authenticated user, independently of its ban fields.
+    if is_anonymized_user(user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is closed")
     if getattr(user, "is_banned", False):
         banned_until = getattr(user, "banned_until", None)
         if not banned_until:

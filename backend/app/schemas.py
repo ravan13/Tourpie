@@ -229,7 +229,9 @@ class AgencyTeamMemberCreateRequest(BaseModel):
 class AgencyCustomerSummary(BaseModel):
     user_id: int
     full_name: Optional[str] = None
-    email: EmailStr
+    # ``None`` for an anonymized customer: the synthetic deleted-account email is
+    # never exposed to the agency.
+    email: Optional[EmailStr] = None
     bookings_count: int
     total_spent: float
 

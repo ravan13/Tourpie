@@ -30,6 +30,7 @@ Run with:
 """
 
 import datetime
+import json
 import sys
 import types
 import unittest
@@ -113,6 +114,21 @@ class FakeDb:
 
 def make_user(uid, name):
     return types.SimpleNamespace(id=uid, display_name=name, full_name=None, email=None)
+
+
+def make_anonymized_user(uid):
+    """A row scrubbed by ``admin_delete_user``: cleared profile + synthetic email.
+
+    The email matches the synthetic ``deleted+<id>@example.invalid`` signature and
+    ``banned_reason`` carries the dedicated ``"deleted"`` anonymization marker.
+    """
+    return types.SimpleNamespace(
+        id=uid,
+        display_name=None,
+        full_name=None,
+        email=f"deleted+{uid}@example.invalid",
+        banned_reason="deleted",
+    )
 
 
 def make_booking(**overrides):
@@ -257,6 +273,17 @@ class DocumentListBatchingTests(unittest.TestCase):
         self.assertEqual(docs[0].uploader_display_name, "Bob")
         self.assertIsNone(docs[1].uploader_display_name)
 
+    def test_anonymized_uploader_resolves_to_none(self):
+        docs = [make_document(1, 5), make_document(2, 2)]
+        db = FakeDb([[make_booking()], docs, [make_anonymized_user(5), make_user(2, "Bob")]])
+        tm.list_trip_booking_documents(BOOKING_ID, db=db, user=customer())
+
+        # The synthetic 'deleted+5@example.invalid' address is never a display name.
+        self.assertIsNone(docs[0].uploader_display_name)
+        self.assertEqual(docs[1].uploader_display_name, "Bob")
+        # Batching is unchanged: booking + documents + one batched user lookup.
+        self.assertEqual(db.query_calls, 3)
+
     def test_commits_once(self):
         db, _, _ = self._run(1)
         self.assertEqual(db.commit_calls, 1)
@@ -331,6 +358,19 @@ class MessageListBatchingTests(unittest.TestCase):
         self.assertEqual(returned[0].sender_display_name, "Bob")
         self.assertIsNone(returned[1].sender_display_name)
 
+    def test_anonymized_sender_resolves_to_none(self):
+        msgs = [
+            make_orm_message(1, sender_id=5),
+            make_orm_message(2, sender_id=2),
+        ]
+        db = FakeDb([[make_booking()], msgs, [], [make_anonymized_user(5), make_user(2, "Bob")]])
+        returned = tm.list_trip_booking_messages(BOOKING_ID, db=db, user=customer())
+
+        self.assertIsNone(returned[0].sender_display_name)
+        self.assertEqual(returned[1].sender_display_name, "Bob")
+        # Batching is unchanged: booking + messages + bulk update + user lookup.
+        self.assertEqual(db.query_calls, 4)
+
     def test_commits_once(self):
         db, _, _ = self._run(1)
         self.assertEqual(db.commit_calls, 1)
@@ -397,6 +437,36 @@ class WorkspaceBatchingTests(unittest.TestCase):
         self.assertIsNone(documents[0].uploader_display_name)
         self.assertIsNone(messages[0].sender_display_name)
 
+    def test_anonymized_users_resolve_to_none_in_payload(self):
+        timeline = [make_timeline_event(1, actor_id=5), make_timeline_event(2, actor_id=2)]
+        documents = [make_document(1, uploader_id=5)]
+        messages = [make_ns_message(1, sender_id=5), make_ns_message(2, sender_id=2)]
+        review = make_review(1, user_id=5)
+        db = FakeDb(
+            [
+                [make_booking()],
+                *enrichment_results(),
+                [],            # trip_request
+                [],            # trip_offer
+                timeline,
+                documents,
+                [],            # payments
+                [],            # checklist
+                messages,
+                [review],
+                [make_anonymized_user(5), make_user(2, "Bob")],
+            ]
+        )
+        tm.get_trip_booking_workspace(BOOKING_ID, db=db, user=customer())
+
+        # Anonymized actors resolve to None; normal users keep their display name.
+        self.assertEqual([e.actor_display_name for e in timeline], [None, "Bob"])
+        self.assertIsNone(documents[0].uploader_display_name)
+        self.assertEqual([m.sender_display_name for m in messages], [None, "Bob"])
+        self.assertIsNone(review.user_display_name)
+        # No N+1 regression: same constant query count as the steady-state test.
+        self.assertEqual(db.query_calls, 19)
+
     def test_inbound_messages_marked_read_but_not_own(self):
         messages = [
             make_ns_message(1, sender_id=2, is_read=False),  # inbound -> read
@@ -410,6 +480,294 @@ class WorkspaceBatchingTests(unittest.TestCase):
     def test_commits_once(self):
         db, _, _, _, _ = self._run(1)
         self.assertEqual(db.commit_calls, 1)
+
+
+class AgreementAnonymizedCustomerTests(unittest.TestCase):
+    """The booking agreement must never emit an anonymized customer's synthetic email."""
+
+    def _run(self, cust):
+        # ``_agreement_from_booking`` queries trip_request, trip_offer, customer, agency.
+        req = types.SimpleNamespace(
+            id=101, destination=None, country=None, city=None,
+            start_date=None, end_date=None, duration=None,
+        )
+        db = FakeDb([[req], [], [cust] if cust is not None else [], []])
+        return tm._agreement_from_booking(
+            db, make_booking(terms_snapshot=None, accepted_at=None)
+        )
+
+    def test_anonymized_customer_email_is_not_exposed(self):
+        agreement = self._run(make_anonymized_user(1))
+
+        self.assertEqual(agreement.customer["user_id"], 1)
+        self.assertIsNone(agreement.customer["display_name"])
+        self.assertIsNone(agreement.customer["email"])
+        self.assertNotIn("example.invalid", str(agreement.model_dump()))
+
+    def test_anonymized_customer_email_hidden_after_unban(self):
+        cust = make_anonymized_user(1)
+        cust.banned_reason = None  # ban marker cleared, synthetic email persists.
+        agreement = self._run(cust)
+
+        self.assertIsNone(agreement.customer["email"])
+        self.assertNotIn("example.invalid", str(agreement.model_dump()))
+
+    def test_normal_customer_payload_unchanged(self):
+        cust = types.SimpleNamespace(id=1, full_name="Ann Lee", email="ann@example.com")
+        agreement = self._run(cust)
+
+        self.assertEqual(agreement.customer["display_name"], "Ann Lee")
+        self.assertEqual(agreement.customer["email"], "ann@example.com")
+
+    def test_missing_customer_still_none(self):
+        agreement = self._run(None)
+        self.assertIsNone(agreement.customer)
+
+    def _run_with_snapshot(self, cust, snapshot_json):
+        # Same query order as ``_run`` but with a stored snapshot present. The
+        # agreement endpoint builds the customer block from the live user, so a
+        # snapshot that embeds a customer identity must never be surfaced.
+        req = types.SimpleNamespace(
+            id=101, destination=None, country=None, city=None,
+            start_date=None, end_date=None, duration=None,
+        )
+        db = FakeDb([[req], [], [cust] if cust is not None else [], []])
+        return tm._agreement_from_booking(
+            db,
+            make_booking(terms_snapshot=None, accepted_at=None, agreement_snapshot=snapshot_json),
+        )
+
+    def test_agreement_path_ignores_snapshot_customer_block(self):
+        poisoned = json.dumps(
+            {
+                "destination": "Kyoto",
+                "customer": {
+                    "user_id": 1,
+                    "email": "real.customer@example.com",
+                    "display_name": "Real Customer",
+                },
+            }
+        )
+        agreement = self._run_with_snapshot(make_anonymized_user(1), poisoned)
+
+        self.assertEqual(agreement.customer["user_id"], 1)
+        self.assertIsNone(agreement.customer["email"])
+        self.assertIsNone(agreement.customer["display_name"])
+        serialized = str(agreement.model_dump())
+        self.assertNotIn("real.customer@example.com", serialized)
+        self.assertNotIn("Real Customer", serialized)
+
+    def test_agreement_path_uses_live_identity_not_snapshot(self):
+        poisoned = json.dumps(
+            {"customer": {"user_id": 1, "email": "snapshot@example.com", "display_name": "Snapshot Name"}}
+        )
+        cust = types.SimpleNamespace(id=1, full_name="Ann Lee", email="ann@example.com")
+        agreement = self._run_with_snapshot(cust, poisoned)
+
+        # The live user's identity is used; the snapshot's stored values are never surfaced.
+        self.assertEqual(agreement.customer["email"], "ann@example.com")
+        self.assertEqual(agreement.customer["display_name"], "Ann Lee")
+        self.assertNotIn("snapshot@example.com", str(agreement.model_dump()))
+
+
+class WorkspaceAgreementSnapshotRedactionTests(unittest.TestCase):
+    """Phase 2A: the workspace agreement_snapshot must not leak an anonymized customer.
+
+    The stored snapshot is written at booking acceptance with the customer's real
+    email / display name. ``get_trip_booking_workspace`` must redact only those two
+    fields for an anonymized customer, leaving every other agreement field and the
+    persisted column untouched.
+    """
+
+    def _snapshot(self):
+        return json.dumps(
+            {
+                "booking_code": "TP-7",
+                "customer": {
+                    "user_id": 1,
+                    "email": "real.customer@example.com",
+                    "display_name": "Real Customer",
+                },
+                "agency": {"agency_id": 2, "name": "Acme Travel"},
+                "destination": "Kyoto",
+                "country": "Japan",
+                "price": 1234,
+            }
+        )
+
+    def _run(self, snapshot_json, customer_result):
+        # No timeline / documents / messages / review -> the batched display-name
+        # lookup short-circuits without a query, so the customer lookup is the only
+        # extra query (and runs only because a snapshot is present).
+        booking = make_booking(agreement_snapshot=snapshot_json)
+        db = FakeDb(
+            [
+                [booking],
+                *enrichment_results(),
+                [],               # trip_request
+                [],               # trip_offer
+                [],               # timeline
+                [],               # documents
+                [],               # payments
+                [],               # checklist
+                [],               # messages
+                [],               # review
+                customer_result,  # customer lookup for snapshot redaction
+            ]
+        )
+        result = tm.get_trip_booking_workspace(BOOKING_ID, db=db, user=customer())
+        return db, booking, result
+
+    def test_anonymized_customer_email_not_exposed(self):
+        _, _, result = self._run(self._snapshot(), [make_anonymized_user(1)])
+
+        self.assertIsNone(result.agreement_snapshot["customer"]["email"])
+        self.assertNotIn("real.customer@example.com", json.dumps(result.agreement_snapshot))
+
+    def test_anonymized_customer_display_name_not_exposed(self):
+        _, _, result = self._run(self._snapshot(), [make_anonymized_user(1)])
+
+        self.assertIsNone(result.agreement_snapshot["customer"]["display_name"])
+        self.assertNotIn("Real Customer", json.dumps(result.agreement_snapshot))
+
+    def test_normal_customer_snapshot_unchanged(self):
+        _, _, result = self._run(self._snapshot(), [make_user(1, "Real Customer")])
+
+        customer_block = result.agreement_snapshot["customer"]
+        self.assertEqual(customer_block["email"], "real.customer@example.com")
+        self.assertEqual(customer_block["display_name"], "Real Customer")
+        # Unrelated agreement and agency fields are never touched.
+        self.assertEqual(result.agreement_snapshot["agency"], {"agency_id": 2, "name": "Acme Travel"})
+        self.assertEqual(result.agreement_snapshot["destination"], "Kyoto")
+        self.assertEqual(result.agreement_snapshot["country"], "Japan")
+        self.assertEqual(result.agreement_snapshot["price"], 1234)
+
+    def test_missing_customer_record_is_safe(self):
+        _, _, result = self._run(self._snapshot(), [])  # customer row not found
+
+        # Fail-closed: an embedded identity whose row cannot be resolved is not
+        # verifiable as normal, so its PII is suppressed. No crash.
+        customer_block = result.agreement_snapshot["customer"]
+        self.assertIsNone(customer_block["email"])
+        self.assertIsNone(customer_block["display_name"])
+
+    def test_missing_customer_with_embedded_identity_is_redacted(self):
+        original = self._snapshot()
+        _, booking, result = self._run(original, [])  # customer row not found
+
+        snapshot = result.agreement_snapshot
+        self.assertIsNone(snapshot["customer"]["email"])
+        self.assertIsNone(snapshot["customer"]["display_name"])
+        # The pseudonymous id and every unrelated agreement/agency field survive.
+        self.assertEqual(snapshot["customer"]["user_id"], 1)
+        self.assertEqual(snapshot["agency"], {"agency_id": 2, "name": "Acme Travel"})
+        self.assertEqual(snapshot["destination"], "Kyoto")
+        self.assertEqual(snapshot["country"], "Japan")
+        self.assertEqual(snapshot["price"], 1234)
+        # The persisted column is byte-for-byte unchanged.
+        self.assertEqual(booking.agreement_snapshot, original)
+
+    def test_missing_customer_without_embedded_identity_is_not_redacted(self):
+        # No customer block at all -> nothing to protect, snapshot untouched.
+        no_customer = json.dumps({"booking_code": "TP-7", "destination": "Kyoto"})
+        _, _, result = self._run(no_customer, [])
+        self.assertEqual(
+            result.agreement_snapshot, {"booking_code": "TP-7", "destination": "Kyoto"}
+        )
+
+        # Customer block without a user_id -> no embedded identity, untouched.
+        no_user_id = json.dumps(
+            {"customer": {"email": "a@b.com", "display_name": "A"}}
+        )
+        _, _, result = self._run(no_user_id, [])
+        self.assertEqual(result.agreement_snapshot["customer"]["email"], "a@b.com")
+        self.assertEqual(result.agreement_snapshot["customer"]["display_name"], "A")
+
+    def test_stored_snapshot_is_not_mutated(self):
+        original = self._snapshot()
+        _, booking, result = self._run(original, [make_anonymized_user(1)])
+
+        # The response is redacted...
+        self.assertIsNone(result.agreement_snapshot["customer"]["email"])
+        # ...while the persisted column is byte-for-byte unchanged.
+        self.assertEqual(booking.agreement_snapshot, original)
+
+    def test_redaction_keeps_pseudonymous_user_id(self):
+        _, _, result = self._run(self._snapshot(), [make_anonymized_user(1)])
+
+        self.assertEqual(result.agreement_snapshot["customer"]["user_id"], 1)
+
+    def test_redaction_preserves_terms_offer_and_unrelated_fields(self):
+        original = json.dumps(
+            {
+                "booking_code": "TP-7",
+                "customer": {
+                    "user_id": 1,
+                    "email": "real.customer@example.com",
+                    "display_name": "Real Customer",
+                },
+                "agency": {"agency_id": 2, "name": "Acme Travel"},
+                "destination": "Kyoto",
+                "country": "Japan",
+                "city": "Kyoto",
+                "price": 1234,
+                "currency": "USD",
+                "terms": "TourPie booking conditions apply.",
+                "included_services": ["hotel", "transfer"],
+                "excluded_services": ["flights"],
+                "accepted_offer": {"offer_id": 201, "title": "Golden Route"},
+                "extra": {"nested": [1, 2, 3]},
+            }
+        )
+        _, booking, result = self._run(original, [make_anonymized_user(1)])
+
+        got = result.agreement_snapshot
+        # Only the two identity fields change; every other field is identical.
+        expected = json.loads(original)
+        expected["customer"]["email"] = None
+        expected["customer"]["display_name"] = None
+        self.assertEqual(got, expected)
+
+        self.assertEqual(got["customer"]["user_id"], 1)
+        self.assertEqual(got["terms"], "TourPie booking conditions apply.")
+        self.assertEqual(got["accepted_offer"], {"offer_id": 201, "title": "Golden Route"})
+        self.assertEqual(got["included_services"], ["hotel", "transfer"])
+        self.assertEqual(got["excluded_services"], ["flights"])
+        self.assertEqual(got["agency"], {"agency_id": 2, "name": "Acme Travel"})
+        self.assertEqual(got["destination"], "Kyoto")
+        self.assertEqual(got["country"], "Japan")
+        self.assertEqual(got["city"], "Kyoto")
+        self.assertEqual(got["price"], 1234)
+        self.assertEqual(got["currency"], "USD")
+        self.assertEqual(got["extra"], {"nested": [1, 2, 3]})
+        # The persisted column stays byte-for-byte unchanged.
+        self.assertEqual(booking.agreement_snapshot, original)
+
+
+class BookingSummaryAgreementSnapshotSafetyTests(unittest.TestCase):
+    """The booking-summary ``agreement`` object never carries customer identity."""
+
+    def test_summary_agreement_excludes_customer_identity(self):
+        poisoned = json.dumps(
+            {
+                "customer": {
+                    "user_id": 1,
+                    "email": "real.customer@example.com",
+                    "display_name": "Real Customer",
+                },
+                "destination": "Kyoto",
+            }
+        )
+        booking = make_booking(agreement_snapshot=poisoned)
+        db = FakeDb(enrichment_results())
+
+        tm._enrich_many_bookings(db, [booking])
+
+        summary = booking.agreement
+        self.assertNotIn("customer", summary)
+        serialized = json.dumps(summary)
+        self.assertNotIn("real.customer@example.com", serialized)
+        self.assertNotIn("Real Customer", serialized)
 
 
 if __name__ == "__main__":

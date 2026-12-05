@@ -11,6 +11,7 @@ import secrets
 from typing import List, Optional
 from urllib.parse import urlsplit
 from ..deps import get_current_user, get_token_payload
+from ..privacy import is_anonymized_user
 from ..utils import as_utc as _as_utc
 import logging
 import os
@@ -240,6 +241,12 @@ def _find_user_by_hashed_token(
             continue
         try:
             if auth.verify_password(token, token_hash):
+                # Defence in depth: never hand back an anonymized (deleted) account
+                # even if a matching, unexpired token hash somehow survived on the
+                # row. Detection is delegated to the canonical helper so the
+                # vocabulary stays in one place.
+                if is_anonymized_user(row):
+                    continue
                 return row
         except Exception:
             continue
@@ -726,6 +733,7 @@ def admin_delete_user(
 
     user.email = new_email
     user.full_name = None
+    user.avatar_url = None
     user.phone_number = None
     user.country = None
     user.preferred_destinations = None
@@ -736,10 +744,75 @@ def admin_delete_user(
     user.is_verified = False
     user.is_email_verified = False
     user.is_phone_verified = False
+
+    # Invalidate every outstanding authentication / verification artifact so a
+    # credential issued before deletion (OTP code, email-verification link,
+    # pending email-change link, password-reset code) can no longer act on the
+    # anonymized account. This is what stops a retained email-change token from
+    # restoring the real email and minting a new access token (and a retained
+    # verification link from mutating the closed account's verification state).
+    # Nullable columns are cleared to None; numeric counters reset to 0.
+    user.verification_code = None
+    user.verification_code_hash = None
+    user.verification_expires_at = None
+    user.verification_sent_at = None
+    user.verification_rate_window_start = None
+    user.verification_rate_count = 0
+    user.email_verification_token_hash = None
+    user.email_verification_token_expires_at = None
+    user.phone_verification_code_hash = None
+    user.phone_verification_expires_at = None
+    user.phone_verification_sent_at = None
+    user.phone_verification_rate_window_start = None
+    user.phone_verification_rate_count = 0
+    user.pending_email = None
+    user.email_change_token_hash = None
+    user.email_change_token_expires_at = None
+    user.email_change_sent_at = None
+    user.email_change_rate_window_start = None
+    user.email_change_rate_count = 0
+    user.password_reset_token_hash = None
+    user.password_reset_expires_at = None
+    user.password_reset_sent_at = None
+    user.password_reset_rate_window_start = None
+    user.password_reset_rate_count = 0
+
     user.hashed_password = auth.get_password_hash(secrets.token_urlsafe(18))
     user.is_banned = True
     user.banned_until = None
     user.banned_reason = "deleted"
+
+    # Revoke every active session of the anonymized account so a token minted
+    # before deletion cannot keep authenticating (via its `sid`) until JWT expiry.
+    # Only not-yet-revoked sessions are touched, preserving original timestamps.
+    now = datetime.now(timezone.utc)
+    active_sessions = (
+        db.query(models.UserSession)
+        .filter(
+            models.UserSession.user_id == user.id,
+            models.UserSession.revoked_at.is_(None),
+        )
+        .all()
+    )
+    for session in active_sessions:
+        session.revoked_at = now
+
+    # Retain the account's authentication delivery-log history but strip the PII
+    # it carries: the recipient (email / phone) and any provider error detail.
+    # Operational columns (user_id, channel, purpose, provider, status,
+    # created_at) are preserved so the log stays useful. Selection is strictly
+    # scoped to this user's id, so no other account's rows are touched and rows
+    # with a NULL user_id are left alone. This participates in the existing
+    # transaction (single commit below) and no records are deleted.
+    delivery_logs = (
+        db.query(models.AuthDeliveryLog)
+        .filter(models.AuthDeliveryLog.user_id == user.id)
+        .all()
+    )
+    for log in delivery_logs:
+        log.recipient = "[REDACTED]"
+        log.error = None
+
     db.commit()
     return {"message": "deleted"}
 
@@ -1195,24 +1268,21 @@ def confirm_email_change(request: Request, token: str = Query(..., min_length=12
 @router.post("/onboarding", response_model=schemas.User)
 def onboarding(
     body: schemas.UserOnboarding,
-    token: str = Depends(oauth2_scheme),
+    current_user: models.User = Depends(get_current_user),
     db: Session = Depends(database.get_db),
 ):
-    payload = auth.decode_access_token(token)
-    if not payload or not payload.get("sub"):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid token")
-    db_user = db.query(models.User).filter(models.User.email == payload["sub"]).first()
-    if not db_user:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    db_user.preferred_destinations = json.dumps(body.preferred_destinations or [])
-    db_user.budget_range = body.budget_range
-    db_user.travel_style = body.travel_style
-    db_user.interests = json.dumps(body.interests or [])
-    db_user.onboarding_completed = True
+    # Resolve the caller through the shared authentication dependency so onboarding
+    # enforces the same account-state checks as every other authenticated endpoint
+    # (JWT expiry, session revocation/expiry, ordinary bans, and permanent
+    # anonymized-account closure). No manual token decoding is performed here.
+    current_user.preferred_destinations = json.dumps(body.preferred_destinations or [])
+    current_user.budget_range = body.budget_range
+    current_user.travel_style = body.travel_style
+    current_user.interests = json.dumps(body.interests or [])
+    current_user.onboarding_completed = True
     db.commit()
-    db.refresh(db_user)
-    return db_user
+    db.refresh(current_user)
+    return current_user
 
 @router.post("/login")
 async def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(database.get_db)):
@@ -1229,6 +1299,12 @@ async def login(request: Request, form_data: OAuth2PasswordRequestForm = Depends
             headers={"WWW-Authenticate": "Bearer"},
         )
     _clear_auth_failures("login", username)
+
+    # Permanently-closed (anonymized) accounts can never sign in again, regardless
+    # of their current ban flags. Checked before the ban check so an anonymized
+    # account is refused even if its ban markers were cleared by another action.
+    if is_anonymized_user(user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is closed")
 
     now = datetime.now(timezone.utc)
     if getattr(user, "is_banned", False):
@@ -1415,7 +1491,10 @@ def admin_impersonate(
             reporter_user_id=current_user.id,
             reason="admin_impersonate",
             action="impersonated",
-            note=f"{current_user.email} impersonated {target.email} (session {session_id or 'unknown'})",
+            # Reference accounts by their stable ids rather than embedding raw
+            # email addresses: the audit event stays fully useful (who acted, on
+            # whom, in which session) without retaining PII in free text.
+            note=f"admin user #{current_user.id} impersonated user #{target.id} (session {session_id or 'unknown'})",
             reviewed_at=datetime.now(timezone.utc),
             reviewed_by_user_id=current_user.id,
         )
@@ -1582,6 +1661,9 @@ def refresh_access_token(
     user = db.query(models.User).filter(models.User.id == current_user.id).first()
     if not user:
         raise HTTPException(status_code=404, detail="User not found")
+    # An anonymized account must never receive a refreshed token.
+    if is_anonymized_user(user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Account is closed")
     role_value = user.role.value if hasattr(user.role, "value") else user.role
     if role_value != "admin":
         if not getattr(user, "is_email_verified", False):

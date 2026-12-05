@@ -10,6 +10,7 @@ import threading
 import time
 from .. import models, schemas, database
 from ..deps import get_current_user, get_optional_user
+from ..privacy import is_anonymized_user
 
 router = APIRouter()
 
@@ -28,6 +29,22 @@ PACKAGE_STATUSES = {"draft", "active", "expired", "archived"}
 
 def _now_utc() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
+
+
+def _public_review_author(user: Optional[models.User]) -> Optional[schemas.UserPublic]:
+    """Sanitize a review author for a public response.
+
+    Read-path only: the author is rendered as a ``UserPublic`` on the response
+    object; no stored review or user record is modified. An anonymized author's
+    ``full_name`` and ``avatar_url`` are suppressed (the pseudonymous ``id`` is
+    preserved), following ``app.privacy.is_anonymized_user``. A missing author
+    resolves to ``None`` so existing safe behavior is unchanged.
+    """
+    if user is None:
+        return None
+    if is_anonymized_user(user):
+        return schemas.UserPublic(id=user.id, full_name=None, avatar_url=None)
+    return schemas.UserPublic.model_validate(user)
 
 def _today_utc() -> datetime.date:
     return _now_utc().date()
@@ -695,6 +712,8 @@ def get_package_reviews(package_id: int, db: Session = Depends(database.get_db))
         .order_by(models.Review.created_at.desc())
         .all()
     )
+    for review in reviews:
+        review.user = _public_review_author(review.user)
     return reviews
 
 @router.post("/{package_id}/reviews", response_model=schemas.ReviewWithUser)

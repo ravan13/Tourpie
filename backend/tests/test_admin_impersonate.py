@@ -280,8 +280,12 @@ class AuditLogTests(ImpersonationBase):
         self.assertEqual(row.user_id, target.id)
         self.assertEqual(row.reviewed_by_user_id, self.admin.id)
         self.assertEqual(row.reporter_user_id, self.admin.id)
-        self.assertIn(self.admin.email, row.note)
-        self.assertIn(target.email, row.note)
+        # Phase 2B-6c-2: the note identifies both accounts by stable id, not by
+        # the raw email addresses.
+        self.assertIn(f"#{self.admin.id}", row.note)
+        self.assertIn(f"#{target.id}", row.note)
+        self.assertNotIn(self.admin.email, row.note)
+        self.assertNotIn(target.email, row.note)
         self.assertIn(payload["sid"], row.note)
 
     def test_records_one_row_per_impersonation(self):

@@ -8,6 +8,7 @@ from datetime import datetime, timezone, date, timedelta
 from pathlib import Path
 from .. import models, schemas, database, auth
 from ..deps import get_current_user
+from ..privacy import is_anonymized_user
 from .packages import _today_utc
 import logging
 import os
@@ -697,7 +698,11 @@ def list_customers(
         schemas.AgencyCustomerSummary(
             user_id=r.user_id,
             full_name=r.full_name,
-            email=r.email,
+            # An anonymized (deleted) account keeps its row so the operational
+            # figures stay intact, but its synthetic deleted-account email must
+            # not leak to the agency: it is reported as ``None``. Normal
+            # customers are returned unchanged.
+            email=None if is_anonymized_user(r) else r.email,
             bookings_count=int(r.bookings_count or 0),
             total_spent=float(r.total_spent or 0),
         )

@@ -6,6 +6,7 @@ import datetime
 
 from .. import models, schemas, database
 from ..deps import get_current_user
+from ..privacy import is_anonymized_user
 
 router = APIRouter()
 
@@ -211,6 +212,10 @@ def unban_user(
     target = db.query(models.User).filter(models.User.id == user_id).first()
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
+    # An anonymized (deleted) account is permanently closed and cannot be
+    # reactivated; its markers must stay intact.
+    if is_anonymized_user(target):
+        raise HTTPException(status_code=400, detail="Cannot reactivate a deleted account")
 
     now = datetime.datetime.now(datetime.timezone.utc)
     target.is_banned = False

@@ -460,7 +460,7 @@ class BookingCreate(BookingBase):
 
 class Booking(BookingBase):
     id: int
-    user_id: int
+    user_id: Optional[int] = None
     total_price: float
     offered_total_price: Optional[float] = None
     booking_date: datetime
@@ -514,7 +514,7 @@ class ReviewCreate(ReviewBase):
 
 class Review(ReviewBase):
     id: int
-    user_id: int
+    user_id: Optional[int] = None
     created_at: datetime
 
     class Config:

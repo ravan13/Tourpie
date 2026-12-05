@@ -8,8 +8,10 @@ from app.models import Base
 
 
 # Each token denotes ix_<table>_<column>; a trailing * denotes a unique index.
+# The inventory is the frozen 0004 manifest plus the single-column indexes owned
+# by revision 0006 (users.agency_id; bookings/reviews.user_id and package_id).
 SINGLE_COLUMNS = {
-    "users": "email* phone_number pending_email",
+    "users": "email* phone_number pending_email agency_id",
     "user_sessions": "session_id* user_id created_at last_seen_at expires_at revoked_at",
     "agencies": "name* phone_number",
     "agency_applications": "",
@@ -23,8 +25,8 @@ SINGLE_COLUMNS = {
     "blog_articles": "slug* category",
     "newsletter_subscribers": "email*",
     "moderation_logs": "entity_type entity_id user_id reporter_user_id",
-    "bookings": "",
-    "reviews": "",
+    "bookings": "user_id package_id",
+    "reviews": "user_id package_id",
     "agency_availability": "agency_id date",
     "agency_team_members": "agency_id email",
     "favorites": "user_id package_id",

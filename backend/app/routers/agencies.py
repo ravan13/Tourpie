@@ -1,6 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, status
 from fastapi.security import OAuth2PasswordBearer
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import case, func, or_
 from typing import List, Optional
@@ -9,6 +9,7 @@ from pathlib import Path
 from .. import models, schemas, database, auth
 from ..deps import _normalize_agency_status, get_current_user, require_approved_agency
 from ..privacy import is_anonymized_user
+from ..services import storage
 from .packages import _today_utc
 import logging
 import os
@@ -40,93 +41,52 @@ EMAIL_VERIFICATION_LINK_EXPIRE_HOURS = int(os.getenv("EMAIL_VERIFICATION_LINK_EX
 # accept only file types confirmed by magic bytes (the client MIME type is never trusted).
 MAX_APPLICATION_UPLOAD_BYTES = max(1024, int(os.getenv("MAX_AGENCY_UPLOAD_BYTES", str(5 * 1024 * 1024))))
 UPLOAD_CHUNK_BYTES = 64 * 1024
-UPLOAD_HEADER_BYTES = 16
-ALLOWED_UPLOAD_TYPES = {
-    "application/pdf": ".pdf",
-    "image/jpeg": ".jpg",
-    "image/png": ".png",
-    "image/webp": ".webp",
-}
-UPLOAD_TYPE_ALIASES = {"image/jpg": "image/jpeg", "image/pjpeg": "image/jpeg", "application/x-pdf": "application/pdf"}
-UPLOAD_DIR_ROOT = Path(__file__).resolve().parent.parent.parent
+# Reuse the shared storage allow-list (MIME -> canonical extension) so this router and the
+# generic uploads router never diverge on which document types are permitted.
+ALLOWED_UPLOAD_TYPES = storage.DOCUMENT_MIME_EXTENSIONS
+# Local storage root. Sourced from the shared storage configuration so that uploads
+# (written through the storage service) and downloads (served below) always agree, and
+# so STORAGE_DIR can relocate local files without changing this router.
+UPLOAD_DIR_ROOT = storage.default_local_storage_dir()
 UPLOAD_STORAGE_ROOT = UPLOAD_DIR_ROOT / "uploads"
 # Only these types may ever be served inline; anything else is sent as a binary download so a
-# mislabeled file (html/svg) can never be rendered as markup by the browser.
-UPLOAD_MEDIA_TYPES = {
-    ".pdf": "application/pdf",
-    ".jpg": "image/jpeg",
-    ".jpeg": "image/jpeg",
-    ".png": "image/png",
-    ".webp": "image/webp",
-}
+# mislabeled file (html/svg) can never be rendered as markup by the browser. Sourced from the
+# shared storage tables so the safe-inline allow-list stays identical everywhere.
+UPLOAD_MEDIA_TYPES = storage.MEDIA_TYPES_BY_EXTENSION
 
 def _document_media_type(path: Path) -> str:
-    return UPLOAD_MEDIA_TYPES.get(path.suffix.lower(), "application/octet-stream")
+    return storage.media_type_for(path, UPLOAD_MEDIA_TYPES)
 
-def _sniff_upload_type(header: bytes) -> Optional[str]:
-    """Detect the real file type from magic bytes."""
-    if header.startswith(b"%PDF-"):
-        return "application/pdf"
-    if header.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if header.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if header[:4] == b"RIFF" and header[8:12] == b"WEBP":
-        return "image/webp"
-    return None
-
-def _safe_upload_name(filename: str, detected_type: str) -> str:
-    """Build a flat, sanitized file name: no directories, no traversal, canonical extension."""
-    base = (filename or "").replace("\\", "/").split("/")[-1]
-    stem = Path(base).stem
-    cleaned = "".join(ch for ch in stem if ch.isalnum() or ch in (".", "_", "-")).strip("._-")
-    if not cleaned:
-        cleaned = "document"
-    return f"{cleaned[:80]}{ALLOWED_UPLOAD_TYPES[detected_type]}"
+# Magic-byte sniffing, flat-filename sanitizing and the shared validation sequence live in
+# the storage service; this wrapper only maps the shared error to an HTTP 400.
+_sniff_upload_type = storage.sniff_content_type
 
 def _validate_application_upload(upload: UploadFile, *, field: str) -> tuple[str, str]:
     """Validate an agency verification document before any database write happens."""
-    declared = (getattr(upload, "content_type", None) or "").strip().lower()
-    declared = UPLOAD_TYPE_ALIASES.get(declared, declared)
-    if declared and declared not in ("application/octet-stream", "") and declared not in ALLOWED_UPLOAD_TYPES:
-        raise HTTPException(status_code=400, detail=f"Unsupported file type for {field}")
-
-    declared_size = getattr(upload, "size", None)
-    if isinstance(declared_size, int) and declared_size > MAX_APPLICATION_UPLOAD_BYTES:
-        raise HTTPException(status_code=400, detail=f"File is too large for {field}")
-
     try:
-        upload.file.seek(0)
-        header = upload.file.read(UPLOAD_HEADER_BYTES)
-        upload.file.seek(0)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=f"Invalid file for {field}") from exc
-
-    detected = _sniff_upload_type(header)
-    if not detected:
-        raise HTTPException(status_code=400, detail=f"Unsupported file type for {field}")
-    if declared and declared not in ("application/octet-stream", "") and declared != detected:
-        raise HTTPException(status_code=400, detail=f"File type does not match its content for {field}")
-
-    return detected, _safe_upload_name(upload.filename or "", detected)
+        return storage.validate_upload(
+            upload.file,
+            filename=upload.filename or "",
+            declared_type=getattr(upload, "content_type", None),
+            size=getattr(upload, "size", None),
+            allowed_types=ALLOWED_UPLOAD_TYPES,
+            max_bytes=MAX_APPLICATION_UPLOAD_BYTES,
+            field=field,
+        )
+    except storage.UploadValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 def _write_upload_stream(upload: UploadFile, dest: Path) -> None:
     """Stream an upload to disk, aborting past the size limit and removing partial files."""
-    written = 0
-    upload.file.seek(0)
     try:
-        with dest.open("wb") as handle:
-            while True:
-                chunk = upload.file.read(UPLOAD_CHUNK_BYTES)
-                if not chunk:
-                    break
-                written += len(chunk)
-                if written > MAX_APPLICATION_UPLOAD_BYTES:
-                    raise HTTPException(status_code=400, detail="File is too large")
-                handle.write(chunk)
-    except HTTPException:
-        dest.unlink(missing_ok=True)
-        raise
+        storage.copy_stream_to_path(
+            upload.file,
+            dest,
+            max_bytes=MAX_APPLICATION_UPLOAD_BYTES,
+            chunk_bytes=UPLOAD_CHUNK_BYTES,
+        )
+    except storage.FileTooLargeError as exc:
+        raise HTTPException(status_code=400, detail="File is too large") from exc
 
 def _frontend_base_url() -> str:
     return (os.getenv("FRONTEND_BASE_URL") or os.getenv("NEXT_PUBLIC_SITE_URL") or "http://127.0.0.1:3000").strip().rstrip("/")
@@ -450,8 +410,10 @@ def apply_as_agency(
     db.commit()
     db.refresh(app_row)
 
-    base_dir = (UPLOAD_STORAGE_ROOT / "agency_applications" / str(app_row.id)).resolve()
-    base_dir.mkdir(parents=True, exist_ok=True)
+    # Persist verification documents through the storage abstraction; the logical key
+    # keeps the historic ``uploads/agency_applications/<id>/<kind>_<name>`` layout so
+    # the download route and existing rows keep resolving unchanged.
+    store = storage.get_storage()
 
     def save_file(kind: str, up: Optional[UploadFile]) -> Optional[str]:
         if not up or not up.filename:
@@ -459,12 +421,17 @@ def apply_as_agency(
         validated = validated_uploads.get(kind)
         if not validated:
             return None
-        _, safe_name = validated
-        dest = (base_dir / f"{kind}_{safe_name}").resolve()
-        if dest.parent != base_dir:
-            raise HTTPException(status_code=400, detail=f"Invalid file name for {kind}")
-        _write_upload_stream(up, dest)
-        return dest.relative_to(UPLOAD_DIR_ROOT).as_posix()
+        detected, safe_name = validated
+        key = f"uploads/agency_applications/{app_row.id}/{kind}_{safe_name}"
+        store.save(
+            key,
+            up.file,
+            content_type=detected,
+            max_bytes=MAX_APPLICATION_UPLOAD_BYTES,
+            chunk_bytes=UPLOAD_CHUNK_BYTES,
+            visibility=storage.VISIBILITY_PRIVATE,
+        )
+        return key
 
     app_row.business_license_path = save_file("business_license", business_license)
     app_row.tourism_certificate_path = save_file("tourism_certificate", tourism_certificate)
@@ -566,14 +533,21 @@ def download_agency_application_document(
     if not rel_path:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    abs_path = (UPLOAD_DIR_ROOT / rel_path).resolve()
-    # Stored paths are generated internally, but never serve anything outside the uploads root.
-    if UPLOAD_STORAGE_ROOT.resolve() not in abs_path.parents:
-        raise HTTPException(status_code=404, detail="Document not found")
-    if not abs_path.is_file():
-        raise HTTPException(status_code=404, detail="Document not found")
+    store = storage.get_storage()
+    if isinstance(store, storage.LocalStorage):
+        # Local provider keeps the historic on-disk layout and containment check.
+        abs_path = (UPLOAD_DIR_ROOT / rel_path).resolve()
+        # Stored paths are generated internally, but never serve anything outside the uploads root.
+        if UPLOAD_STORAGE_ROOT.resolve() not in abs_path.parents:
+            raise HTTPException(status_code=404, detail="Document not found")
+        if not abs_path.is_file():
+            raise HTTPException(status_code=404, detail="Document not found")
+        return FileResponse(str(abs_path), media_type=_document_media_type(abs_path))
 
-    return FileResponse(str(abs_path), media_type=_document_media_type(abs_path))
+    # Remote provider (e.g. R2): stream the object back under a safe media type.
+    if not store.exists(rel_path):
+        raise HTTPException(status_code=404, detail="Document not found")
+    return StreamingResponse(store.open(rel_path), media_type=_document_media_type(Path(rel_path)))
 
 @router.get("/{agency_id}", response_model=schemas.AgencyPublic)
 def get_agency(agency_id: int, db: Session = Depends(database.get_db)):

@@ -2,7 +2,7 @@ from fastapi import FastAPI, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from .database import engine, Base
-from .routers import users, packages, bookings, agencies, recommendations, favorites, messages, notifications, community, blog, moderation, trip_marketplace
+from .routers import users, packages, bookings, agencies, recommendations, favorites, messages, notifications, community, blog, moderation, trip_marketplace, uploads
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
@@ -395,6 +395,7 @@ app.include_router(community.router, prefix="/community", tags=["community"])
 app.include_router(blog.router, prefix="/blog", tags=["blog"])
 app.include_router(moderation.router, prefix="/moderation", tags=["moderation"])
 app.include_router(trip_marketplace.router, tags=["trip_marketplace"])
+app.include_router(uploads.router, prefix="/uploads", tags=["uploads"])
 
 @app.get("/")
 async def root():

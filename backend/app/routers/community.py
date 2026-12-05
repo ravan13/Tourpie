@@ -554,7 +554,8 @@ def update_comment(
     comment.updated_at = datetime.datetime.now(datetime.timezone.utc)
     db.commit()
     db.refresh(comment)
-    comment.user = schemas.UserPublic.model_validate(db.query(models.User).filter(models.User.id == comment.user_id).first())
+    comment_user = db.query(models.User).filter(models.User.id == comment.user_id).first()
+    comment.user = _public_author(comment_user)
     return comment
 
 @router.delete("/comments/{comment_id}")

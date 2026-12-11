@@ -133,7 +133,7 @@ TourPie v1.0.0 is the initial production release of the TourPie travel marketpla
 
 - No production environment configuration committed — deployment must configure `BACKEND_BASE_URL`, `NEXT_PUBLIC_SITE_URL`, `CORS_ORIGINS`, production `DATABASE_*`, and production email provider keys explicitly. Current `.env` is localhost-only — **NO-GO without these being set**.
 - Social login OAuth secrets (Google/Apple) are unconfigured; `social_login` handler exists but redirect URIs/client IDs need setup at providers.
-- No automated database migrations framework; schema patching uses `_ensure_columns()` `ALTER ... IF NOT EXISTS` live DDL only. DB deployments must run against a backup snapshot first and diff for missing `CREATE INDEX IF NOT EXISTS` candidates listed in Sprint 8 DB report.
+- Database schema is owned by Alembic migrations (`backend/alembic/versions/`); production never creates or alters the schema at application startup. DB deployments must run `alembic upgrade head` against a verified backup snapshot (see `docs/DEPLOYMENT.md`).
 - Document upload uses local/storage-directory URL patterns; actual blob store provider (S3/GCS) credentials/endpoint needed for production.
 - SMS provider is debug-console fallback; no production Twilio/MessageBird configured for phone OTPs.
 - Package reviews count/rating snapshot not auto-updated on every new review in all endpoints (derived on display).

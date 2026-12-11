@@ -1,0 +1,32 @@
+// Railpack build plan for the TourPie Railway *backup service* ONLY.
+//
+// This file is intentionally NOT named `railpack.json`. Railpack auto-detects a
+// file with that exact name in the build root, and the main TourPie API service
+// shares the same `/backend` root directory, so the default name would also
+// change that service's image. The backup service selects this file explicitly
+// with the Railpack build variable:
+//
+//     RAILPACK_CONFIG_FILE = railpack.backup.json
+//
+// It only ADDS what the scheduled backup job needs on top of the auto-detected
+// Python build plan; backend/requirements.txt is left completely untouched.
+//
+//   * packages.python    -> pins the interpreter to 3.11 for this service.
+//   * deploy.aptPackages -> installs two binaries into the FINAL (runtime) image
+//     so the job can call them when the container starts:
+//       - postgresql-client -> pg_dump / pg_restore / psql
+//       - age               -> age / age-keygen
+//
+// `deploy.aptPackages` (not the build-only `buildAptPackages`) is used on
+// purpose: the cron container runs pg_dump and age at startup, i.e. at runtime,
+// not during the build step.
+
+{
+  "$schema": "https://schema.railpack.com",
+  "packages": {
+    "python": "3.11"
+  },
+  "deploy": {
+    "aptPackages": ["postgresql-client", "age"]
+  }
+}

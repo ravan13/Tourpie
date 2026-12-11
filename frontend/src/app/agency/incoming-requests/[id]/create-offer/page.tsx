@@ -87,33 +87,6 @@ export default function AgencyCreateOfferPage() {
   const [priceDifferenceReason, setPriceDifferenceReason] = useState<(typeof priceReasons)[number] | "">("");
   const [priceDifferenceNotes, setPriceDifferenceNotes] = useState("");
 
-  useEffect(() => {
-    void (async () => {
-      if (!getStoredToken() || !Number.isFinite(requestId)) {
-        setLoading(false);
-        return;
-      }
-      setLoading(true);
-      try {
-        const row = await api.tripMarketplace.getRequest(requestId);
-        setReq(row);
-        setCurrency(row.budget_currency || row.currency || "USD");
-
-        const ofs = await api.tripMarketplace.agencyListOffers(requestId).catch(() => []);
-        if (ofs && ofs.length > 0) {
-          const draft = ofs.find((o) => o.status === "draft") || ofs[0];
-          setExisting(draft);
-          hydrate(draft, row);
-        }
-      } catch {
-        setReq(null);
-        setExisting(null);
-      } finally {
-        setLoading(false);
-      }
-    })();
-  }, [requestId]);
-
   const hydrate = (o: TripOffer, row: TripRequest) => {
     setTotalPrice(typeof (o.total_price ?? o.price) === "number" ? (o.total_price ?? o.price)! : "");
     setCurrency(o.currency || row.budget_currency || row.currency || "USD");
@@ -146,6 +119,33 @@ export default function AgencyCreateOfferPage() {
     setPriceDifferenceReason((o.price_difference_reason as (typeof priceReasons)[number]) || "");
     setPriceDifferenceNotes(o.price_difference_notes || "");
   };
+
+  useEffect(() => {
+    void (async () => {
+      if (!getStoredToken() || !Number.isFinite(requestId)) {
+        setLoading(false);
+        return;
+      }
+      setLoading(true);
+      try {
+        const row = await api.tripMarketplace.getRequest(requestId);
+        setReq(row);
+        setCurrency(row.budget_currency || row.currency || "USD");
+
+        const ofs = await api.tripMarketplace.agencyListOffers(requestId).catch(() => []);
+        if (ofs && ofs.length > 0) {
+          const draft = ofs.find((o) => o.status === "draft") || ofs[0];
+          setExisting(draft);
+          hydrate(draft, row);
+        }
+      } catch {
+        setReq(null);
+        setExisting(null);
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, [requestId]);
 
   const needsJustification = useMemo(() => {
     if (!req) return false;

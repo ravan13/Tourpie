@@ -112,6 +112,39 @@ export default function CustomTripRequestForm({
   const [attachmentDraft, setAttachmentDraft] = useState("");
   const [offerExpirationHours, setOfferExpirationHours] = useState<24 | 48 | 72>(48);
 
+  const applyDraft = useCallback((d: DraftState) => {
+    if (d.destination !== undefined) setDestination(d.destination);
+    if (d.destination_type !== undefined) setDestinationType(d.destination_type);
+    if (d.country !== undefined) setCountry(d.country);
+    if (d.city !== undefined) setCity(d.city);
+    if (d.start_date !== undefined) setStartDate(d.start_date);
+    if (d.end_date !== undefined) setEndDate(d.end_date);
+    if (d.flexible_dates !== undefined) setFlexibleDates(d.flexible_dates);
+    if (d.duration !== undefined) setDuration(d.duration);
+    if (d.adults !== undefined) setAdults(d.adults);
+    if (d.children !== undefined) setChildren(d.children);
+    if (d.ideal_budget !== undefined) setIdealBudget(d.ideal_budget);
+    if (d.max_budget !== undefined) setMaxBudget(d.max_budget);
+    if (d.budget_currency !== undefined) setBudgetCurrency(d.budget_currency as (typeof budgetCurrencies)[number]);
+    if (d.budget_flexibility !== undefined) setBudgetFlexibility(d.budget_flexibility);
+    if (d.hotel_stars !== undefined) setHotelStars(d.hotel_stars);
+    if (d.meal_preference !== undefined) setMealPreference(d.meal_preference);
+    if (d.transportation !== undefined) setTransportation(d.transportation);
+    if (d.visa_required !== undefined) setVisaRequired(d.visa_required);
+    if (d.travel_style !== undefined) setTravelStyle(d.travel_style);
+    if (d.flight_included !== undefined) setFlightIncluded(d.flight_included);
+    if (d.transfer_included !== undefined) setTransferIncluded(d.transfer_included);
+    if (d.visa_assistance !== undefined) setVisaAssistance(d.visa_assistance);
+    if (d.travel_insurance !== undefined) setTravelInsurance(d.travel_insurance);
+    if (d.preferred_airline !== undefined) setPreferredAirline(d.preferred_airline);
+    if (d.accommodation_preferences !== undefined) setAccommodationPreferences(d.accommodation_preferences);
+    if (d.activities_interests !== undefined) setActivitiesInterests(d.activities_interests);
+    if (d.special_requirements !== undefined) setSpecialRequirements(d.special_requirements);
+    if (d.notes !== undefined) setNotes(d.notes);
+    if (d.attachments !== undefined) setAttachments(d.attachments);
+    if (d.offer_expiration_hours !== undefined) setOfferExpirationHours(d.offer_expiration_hours);
+  }, []);
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -176,7 +209,7 @@ export default function CustomTripRequestForm({
         setLoading(false);
       }
     })();
-  }, [editId, currency, budgetCurrencies, t]);
+  }, [editId, currency, budgetCurrencies, t, applyDraft]);
 
   const currentPayload = useCallback((): DraftState => {
     const idealNum = typeof idealBudget === "number" ? idealBudget : idealBudget === "" ? undefined : Number(idealBudget);
@@ -216,39 +249,6 @@ export default function CustomTripRequestForm({
       offer_expiration_hours: offerExpirationHours,
     };
   }, [destination, destinationType, country, city, startDate, endDate, flexibleDates, duration, adults, children, idealBudget, maxBudget, budgetCurrency, budgetFlexibility, hotelStars, mealPreference, transportation, visaRequired, travelStyle, flightIncluded, transferIncluded, visaAssistance, travelInsurance, preferredAirline, accommodationPreferences, activitiesInterests, specialRequirements, notes, attachments, offerExpirationHours]);
-
-  const applyDraft = (d: DraftState) => {
-    if (d.destination !== undefined) setDestination(d.destination);
-    if (d.destination_type !== undefined) setDestinationType(d.destination_type);
-    if (d.country !== undefined) setCountry(d.country);
-    if (d.city !== undefined) setCity(d.city);
-    if (d.start_date !== undefined) setStartDate(d.start_date);
-    if (d.end_date !== undefined) setEndDate(d.end_date);
-    if (d.flexible_dates !== undefined) setFlexibleDates(d.flexible_dates);
-    if (d.duration !== undefined) setDuration(d.duration);
-    if (d.adults !== undefined) setAdults(d.adults);
-    if (d.children !== undefined) setChildren(d.children);
-    if (d.ideal_budget !== undefined) setIdealBudget(d.ideal_budget);
-    if (d.max_budget !== undefined) setMaxBudget(d.max_budget);
-    if (d.budget_currency !== undefined) setBudgetCurrency(d.budget_currency as (typeof budgetCurrencies)[number]);
-    if (d.budget_flexibility !== undefined) setBudgetFlexibility(d.budget_flexibility);
-    if (d.hotel_stars !== undefined) setHotelStars(d.hotel_stars);
-    if (d.meal_preference !== undefined) setMealPreference(d.meal_preference);
-    if (d.transportation !== undefined) setTransportation(d.transportation);
-    if (d.visa_required !== undefined) setVisaRequired(d.visa_required);
-    if (d.travel_style !== undefined) setTravelStyle(d.travel_style);
-    if (d.flight_included !== undefined) setFlightIncluded(d.flight_included);
-    if (d.transfer_included !== undefined) setTransferIncluded(d.transfer_included);
-    if (d.visa_assistance !== undefined) setVisaAssistance(d.visa_assistance);
-    if (d.travel_insurance !== undefined) setTravelInsurance(d.travel_insurance);
-    if (d.preferred_airline !== undefined) setPreferredAirline(d.preferred_airline);
-    if (d.accommodation_preferences !== undefined) setAccommodationPreferences(d.accommodation_preferences);
-    if (d.activities_interests !== undefined) setActivitiesInterests(d.activities_interests);
-    if (d.special_requirements !== undefined) setSpecialRequirements(d.special_requirements);
-    if (d.notes !== undefined) setNotes(d.notes);
-    if (d.attachments !== undefined) setAttachments(d.attachments);
-    if (d.offer_expiration_hours !== undefined) setOfferExpirationHours(d.offer_expiration_hours);
-  };
 
   const saveDraft = useCallback(async () => {
     const payload = currentPayload();

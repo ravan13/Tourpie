@@ -14,6 +14,8 @@ debug-login-redirect-qa.md
 # Environment
 .env
 .env.*
+# ...but keep the committed placeholder templates tracked.
+!.env.example
 
 # Python virtual environment
 .venv/

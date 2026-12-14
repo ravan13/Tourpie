@@ -1218,7 +1218,26 @@ def delete_package(
         raise HTTPException(status_code=404, detail="Package not found")
     if acting_agency is not None and db_package.agency_id != acting_agency.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
-    
+
+    # Referential-integrity policy (§5): a package that anchors business history
+    # (bookings, reviews or status-log audit entries) is archived / soft-deleted,
+    # never physically removed, so financial, reputational and audit records
+    # survive. Only a package with no history-critical children may be permanently
+    # deleted. ``package_status_logs.package_id`` is ``RESTRICT`` in the policy, so
+    # it must be part of the history check to stay compatible with that constraint.
+    has_history = (
+        db.query(models.Booking.id).filter(models.Booking.package_id == package_id).first() is not None
+        or db.query(models.Review.id).filter(models.Review.package_id == package_id).first() is not None
+        or db.query(models.PackageStatusLog.id).filter(models.PackageStatusLog.package_id == package_id).first() is not None
+    )
+    if has_history:
+        now = _now_utc()
+        db_package.status = "archived"
+        db_package.archived_at = now
+        db_package.updated_at = now
+        db.commit()
+        return {"message": "Package archived successfully", "archived": True}
+
     db.delete(db_package)
     db.commit()
     return {"message": "Package deleted successfully"}

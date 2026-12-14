@@ -1189,9 +1189,24 @@ def delete_trip_request(
     status_value = getattr(row.status, "value", row.status) if row.status else None
     if status_value not in (None, "draft", "cancelled", "expired", "archived"):
         raise HTTPException(status_code=400, detail="Only draft/cancelled/expired/archived requests can be deleted")
-    db.delete(row)
+
+    # Referential-integrity policy (§7, §12): a trip request feeds bookings and
+    # dispute history, so it is archived (soft-deleted) instead of hard-deleted.
+    # The request row is retained, which keeps its ORM ``offers`` cascade from
+    # firing. Only the disposable agency-matching scaffolding
+    # (``trip_request_agency_matches``, the single approved CASCADE child) is
+    # removed; the request/offer-scoped children that carry business or dispute
+    # value — trip offers, trip bookings, trip booking reviews, trip offer
+    # messages and offer comparisons — are deliberately retained.
+    now = _utcnow()
+    row.status = models.TripRequestStatus.ARCHIVED
+    row.archived_at = now
+    row.updated_at = now
+    db.query(models.TripRequestAgencyMatch).filter(
+        models.TripRequestAgencyMatch.trip_request_id == trip_request_id
+    ).delete(synchronize_session=False)
     db.commit()
-    return {"deleted": True}
+    return {"deleted": True, "archived": True}
 
 
 @router.post("/trip-requests/{trip_request_id}/submit", response_model=schemas.TripRequest)

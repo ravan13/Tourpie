@@ -212,10 +212,13 @@ class ActiveAgencyManagementTests(PackageAuthorizationBase):
             pkg.id, schemas.PackageDuplicateRequest(), user=owner, db=self.db))
         self.assertEqual(copied.agency_id, agency.id)
 
-        # delete
+        # delete -> the status change above recorded a status-log entry, so the
+        # package anchors history and is archived rather than physically removed.
         result = self.isolate(lambda: packages.delete_package(pkg.id, user=owner, db=self.db))
-        self.assertEqual(result, {"message": "Package deleted successfully"})
-        self.assertIsNone(self.db.query(models.Package).filter(models.Package.id == pkg.id).first())
+        self.assertEqual(result, {"message": "Package archived successfully", "archived": True})
+        retained = self.db.query(models.Package).filter(models.Package.id == pkg.id).first()
+        self.assertIsNotNone(retained)
+        self.assertEqual(retained.status, "archived")
 
     def test_active_owner_create_ignores_client_supplied_agency_id(self):
         agency = self.seed_agency("Active")
@@ -314,8 +317,10 @@ class AdminAccessPreservedTests(PackageAuthorizationBase):
             pkg.id, schemas.PackageDuplicateRequest(), user=admin, db=self.db))
         self.assertNotEqual(duplicated.id, pkg.id)
 
+        # delete -> the status change above recorded a status-log entry, so the
+        # package anchors history and is archived rather than physically removed.
         deleted = self.isolate(lambda: packages.delete_package(pkg.id, user=admin, db=self.db))
-        self.assertEqual(deleted, {"message": "Package deleted successfully"})
+        self.assertEqual(deleted, {"message": "Package archived successfully", "archived": True})
 
     def test_admin_create_uses_explicit_agency_id(self):
         admin = self.admin_user()

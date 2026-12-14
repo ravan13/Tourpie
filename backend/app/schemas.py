@@ -1089,7 +1089,10 @@ class TripBookingTimelineEvent(BaseModel):
 class TripBookingDocument(BaseModel):
     id: int
     booking_id: int
-    uploader_user_id: int
+    # Nullable-tolerant: the referential-integrity policy clears a nullable actor
+    # reference (SET NULL) while retaining the document row, so a missing uploader
+    # must serialize as ``None`` rather than failing validation.
+    uploader_user_id: Optional[int] = None
     document_type: str
     filename: Optional[str] = None
     file_url: str
@@ -1127,6 +1130,10 @@ class TripBookingPaymentRecord(BaseModel):
     note: Optional[str] = None
     agency_confirmed_at: Optional[datetime] = None
     customer_confirmed_at: Optional[datetime] = None
+    # Nullable-tolerant confirmer references (SET NULL when the confirming user is
+    # cleared); the payment record itself is retained.
+    agency_confirmed_by_user_id: Optional[int] = None
+    customer_confirmed_by_user_id: Optional[int] = None
     created_at: datetime
 
     class Config:
@@ -1176,7 +1183,9 @@ class TripBookingMessage(BaseModel):
     id: int
     booking_id: int
     sender_role: str
-    sender_user_id: int
+    # Nullable-tolerant sender reference (SET NULL); the message row is evidence
+    # and is retained even when its sender link is cleared.
+    sender_user_id: Optional[int] = None
     content: str
     attachment_url: Optional[str] = None
     is_read: bool
@@ -1196,7 +1205,9 @@ class TripBookingReview(BaseModel):
     id: int
     booking_id: int
     trip_request_id: int
-    user_id: int
+    # Nullable-tolerant author reference; a review is a retained reputation record
+    # even if its author link is cleared or anonymized.
+    user_id: Optional[int] = None
     agency_id: int
     rating: int
     comment: Optional[str] = None

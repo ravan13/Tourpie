@@ -512,8 +512,13 @@ def delete_booking(
     db_booking = db.query(models.Booking).filter(models.Booking.id == booking_id).first()
     if not db_booking:
         raise HTTPException(status_code=404, detail="Booking not found")
-    
-    db.delete(db_booking)
+
+    # Referential-integrity policy (§6): booking and financial history is retained.
+    # Prefer soft deletion — reuse the existing terminal ``cancelled`` status —
+    # rather than physically deleting the row, so reconciliation and dispute
+    # evidence is never destroyed. (The classic ``Booking`` table is a leaf, so no
+    # child records are affected.)
+    db_booking.status = models.BookingStatus.CANCELLED.value
     db.commit()
     return {"message": "Booking deleted successfully"}
 

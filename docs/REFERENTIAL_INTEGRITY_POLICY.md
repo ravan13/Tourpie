@@ -1,6 +1,9 @@
 # Referential Integrity & Deletion Policy
 
 **Status:** Approved — 2026-11-29 (documentation only; not yet implemented in schema)
+**Provisional addendum:** 2026-12-16 — decisions **P-2** (community author retention)
+and **P-4** (retention and purge) recorded as **provisional**, pending formal
+business/legal approval. See §12.
 **Workstream:** Task 35 — Timezone & Foreign Keys, Step 5
 **Branch:** `sprint/02-database-storage`
 **Scope:** Policy definition and audit record. No code, model, or migration changes are included.
@@ -463,10 +466,13 @@ must perform any required cleanup explicitly before deleting the parent.
    with which delete behavior. **Production PostgreSQL inspection is still pending.**
 2. Whether community content (posts/comments) should be **cascaded** with the
    author or **anonymized and retained** (affects NOT NULL author columns).
+   **Provisionally decided — see P-2 below.**
 3. Whether classic `Booking` loses hard-delete entirely in favour of soft delete,
    or retains an admin-only hard delete for leaf rows.
 4. Exact **retention periods** for financial, message and audit records, and who
    is authorised to run a permanent-delete purge (§12 "explicitly controlled operation").
+   **Provisionally decided — see P-4 below.** The specific periods and the authorising
+   role remain explicitly unresolved and are **not** guessed here.
 5. Whether the ORM cascades marked `⚠` should be removed, or merely supplemented
    by DB constraints.
 6. **`packages.agency_id` nullability.** The model column is nullable today, while
@@ -478,6 +484,47 @@ must perform any required cleanup explicitly before deleting the parent.
    `cascade="all, delete-orphan"` collection, keep the DB `SET NULL` rule and rely
    on application cleanup, or revisit the retention policy for
    `trip_offer_messages`. **Unresolved.**
+
+### Provisional decisions
+
+> **Status: PROVISIONAL (recorded 2026-12-16).** The two decisions below express
+> TourPie's agreed *safety direction* and are recorded so dependent work can be
+> planned. They are **not final**: each remains subject to formal sign-off by the
+> business/legal owners named against it, and may still change. Nothing here
+> authorises cascade deletion of retained content, invents retention periods,
+> implements a purge, or changes any code, model or database constraint.
+
+**P-2 — Community author retention.** *(owner approval required: Product + Legal)*
+
+- Community **posts, comments and discussion history are preserved** when an
+  account is deleted.
+- **Personal author information is anonymized** (identifying fields scrubbed)
+  rather than removed.
+- **Do not cascade-delete community content because of user deletion.**
+- **Basis.** Aligns with approved principles 1 (soft delete / anonymization, not
+  routine hard delete) and 2 (UGC discussion history is not disposable
+  scaffolding). The author user row is retained in anonymized form, so the NOT
+  NULL author columns stay valid — **no schema change is required**.
+- **Implementation impact.** None at the database layer; the existing
+  anonymize-not-delete account flow already satisfies this. If a genuine hard
+  purge is ever approved, it must run as an explicit, separately authorised
+  operation under **P-4** — never as an ORM cascade.
+
+**P-4 — Retention and purge.** *(owner approval required: Legal/Compliance + Product owner — mandatory)*
+
+- **Preserve historical, financial, booking, message and audit records by
+  default.**
+- **Do not invent retention periods.**
+- **Do not implement automatic permanent purge** until retention periods and the
+  purge authority are approved by the appropriate business/legal owners.
+- **Applicable legal deletion obligations are an explicit exception** that
+  requires review before action; they are not auto-applied and are routed through
+  the approved process.
+- **Basis.** Reinforces approved principle 8 (permanent deletion is a separate,
+  explicitly controlled operation) and principle 2 (history must not disappear
+  through automatic cascade deletion).
+- **Implementation impact.** None until approved — no purge routine, no retention
+  schedule, and no purge/audit columns are created by this decision.
 
 ---
 

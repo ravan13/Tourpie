@@ -115,7 +115,10 @@ class User(Base):
     agency_applications = relationship("AgencyApplication", back_populates="user", foreign_keys="AgencyApplication.user_id")
     favorites = relationship("Favorite", back_populates="user", cascade="all, delete-orphan")
     notifications = relationship("Notification", back_populates="user", cascade="all, delete-orphan")
-    conversations = relationship("Conversation", back_populates="user", cascade="all, delete-orphan")
+    # Referential-integrity policy (§9, §10a): conversations carry dispute
+    # evidence and are retained — no ORM ``delete-orphan`` (approved DB rule is
+    # RESTRICT). The database is authoritative; the app archives at most.
+    conversations = relationship("Conversation", back_populates="user")
     sessions = relationship("UserSession", back_populates="user", cascade="all, delete-orphan")
 
 class UserSession(Base):
@@ -444,7 +447,9 @@ class Conversation(Base):
     user = relationship("User", back_populates="conversations")
     agency = relationship("Agency")
     package = relationship("Package")
-    messages = relationship("Message", back_populates="conversation", cascade="all, delete-orphan")
+    # Policy §9/§10g: messages are dispute evidence and are retained — the DB
+    # rule is RESTRICT, so the ORM must not delete-orphan them.
+    messages = relationship("Message", back_populates="conversation")
 
 class Message(Base):
     __tablename__ = "messages"
@@ -589,7 +594,9 @@ class TripRequest(Base):
 
     user = relationship("User")
     matches = relationship("TripRequestAgencyMatch", back_populates="trip_request", cascade="all, delete-orphan")
-    offers = relationship("TripOffer", back_populates="trip_request", cascade="all, delete-orphan")
+    # Policy §7/§10e: offers must not vanish silently — DB rule is RESTRICT, so
+    # the ORM must not delete-orphan them with the request.
+    offers = relationship("TripOffer", back_populates="trip_request")
 
 class MatchAgencyStatus(str, enum.Enum):
     PENDING = "pending"
@@ -674,8 +681,14 @@ class TripOffer(Base):
     trip_request = relationship("TripRequest", back_populates="offers")
     agency = relationship("Agency")
     created_by_user = relationship("User")
-    messages = relationship("TripOfferMessage", back_populates="trip_offer", cascade="all, delete-orphan")
-    booking = relationship("TripBooking", back_populates="trip_offer", uselist=False, cascade="all, delete-orphan")
+    # Policy §7/§10e: keep the message if the offer is ever purged. The DB rule
+    # is SET NULL on the nullable ``trip_offer_messages.trip_offer_id``;
+    # ``passive_deletes`` makes the database authoritative and stops the ORM from
+    # issuing child DELETEs or nullifying the FK itself.
+    messages = relationship("TripOfferMessage", back_populates="trip_offer", passive_deletes=True)
+    # Policy §7/§10e: a TripBooking must never cascade away with its offer
+    # (DB rule RESTRICT), so no ORM ``delete-orphan``.
+    booking = relationship("TripBooking", back_populates="trip_offer", uselist=False)
 
 class TripBookingStatus(str, enum.Enum):
     CONFIRMED = "confirmed"
@@ -744,12 +757,15 @@ class TripBooking(Base):
     trip_request = relationship("TripRequest")
     user = relationship("User")
     agency = relationship("Agency")
-    timeline_events = relationship("TripBookingTimelineEvent", back_populates="booking", cascade="all, delete-orphan")
-    documents = relationship("TripBookingDocument", back_populates="booking", cascade="all, delete-orphan")
-    payments = relationship("TripBookingPaymentRecord", back_populates="booking", cascade="all, delete-orphan")
-    checklist_items = relationship("TripBookingChecklistItem", back_populates="booking", cascade="all, delete-orphan")
-    review = relationship("TripBookingReview", back_populates="booking", uselist=False, cascade="all, delete-orphan")
-    messages = relationship("TripBookingMessage", back_populates="booking", cascade="all, delete-orphan")
+    # Policy §8/§10f: every TripBooking child is retained (DB rule RESTRICT), so
+    # none of these collections may ORM ``delete-orphan``. The database is
+    # authoritative; a genuine purge is a separate controlled operation.
+    timeline_events = relationship("TripBookingTimelineEvent", back_populates="booking")
+    documents = relationship("TripBookingDocument", back_populates="booking")
+    payments = relationship("TripBookingPaymentRecord", back_populates="booking")
+    checklist_items = relationship("TripBookingChecklistItem", back_populates="booking")
+    review = relationship("TripBookingReview", back_populates="booking", uselist=False)
+    messages = relationship("TripBookingMessage", back_populates="booking")
 
 
 class TripBookingTimelineEvent(Base):

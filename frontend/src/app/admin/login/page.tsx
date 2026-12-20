@@ -4,6 +4,8 @@ import { useLanguage } from "@/context/LanguageContext";
 import { api, getRememberMePreference, getStoredToken, getStoredTokenPayload, SESSION_EXPIRED_KEY, setSessionToken } from "@/lib/api";
 import Logo from "@/components/Logo";
 import Link from "next/link";
+import PasswordInput from "@/components/PasswordInput";
+import PasswordRequirements from "@/components/PasswordRequirements";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
@@ -213,12 +215,11 @@ export default function AdminLoginPage() {
                 <label className="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">
                   {t("auth_password")}
                 </label>
-                <input
+                <PasswordInput
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
-                  type="password"
                   required
-                  className="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
+                  inputClassName="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
                   placeholder="••••••••"
                 />
                 <div className="mt-3 flex justify-end">
@@ -424,23 +425,22 @@ export default function AdminLoginPage() {
               </div>
               <div>
                 <label className="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">{t("auth_new_password")}</label>
-                <input
+                <PasswordInput
                   value={resetNewPassword}
                   onChange={(e) => setResetNewPassword(e.target.value)}
-                  type="password"
                   required
-                  className="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
+                  inputClassName="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
                   placeholder="••••••••"
                 />
+                <PasswordRequirements value={resetNewPassword} />
               </div>
               <div>
                 <label className="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">{t("auth_confirm_password")}</label>
-                <input
+                <PasswordInput
                   value={resetNewPasswordConfirm}
                   onChange={(e) => setResetNewPasswordConfirm(e.target.value)}
-                  type="password"
                   required
-                  className="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
+                  inputClassName="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
                   placeholder="••••••••"
                 />
               </div>

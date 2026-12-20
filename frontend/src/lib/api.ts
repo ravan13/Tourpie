@@ -936,6 +936,118 @@ export interface TripOffer {
   } | null;
 }
 
+/**
+ * Detail projection of an offer as embedded in a trip-booking workspace.
+ *
+ * Mirrors the backend `_offer_to_snapshot_dict` projection returned for
+ * `TripBookingWorkspace.trip_offer`. Every field is optional/nullable because the
+ * snapshot is a projection of the underlying offer row, not the full `TripOffer`.
+ */
+export interface TripOfferDetail {
+  id?: number | null;
+  trip_request_id?: number | null;
+  agency_id?: number | null;
+  status?: string | null;
+  price?: number | null;
+  total_price?: number | null;
+  currency?: string | null;
+  hotel?: string | null;
+  hotel_stars?: number | null;
+  room_type?: string | null;
+  meal_plan?: string | null;
+  flight?: string | null;
+  flight_included?: boolean | null;
+  transfer?: string | null;
+  airport_transfer?: boolean | null;
+  visa?: string | null;
+  visa_support?: boolean | null;
+  insurance?: string | null;
+  insurance_included?: boolean | null;
+  breakfast_included?: boolean | null;
+  lunch_included?: boolean | null;
+  dinner_included?: boolean | null;
+  activities?: string | null;
+  travel_program?: string | null;
+  included_services?: string | null;
+  excluded_services?: string | null;
+  offer_description?: string | null;
+  additional_benefits?: string | null;
+  notes?: string | null;
+  expiration_date?: string | null;
+  expires_at?: string | null;
+  offer_expiration_hours?: number | null;
+  price_difference_reason?: string | null;
+  price_difference_notes?: string | null;
+  offer_attachments?: string | string[] | null;
+  attachments?: string[] | null;
+  accepted_at?: string | null;
+  submitted_at?: string | null;
+  created_at?: string | null;
+}
+
+/**
+ * Snapshot of an accepted offer.
+ *
+ * Used for `TripBooking.offer_accepted`, which the backend fills with the full
+ * `_offer_to_snapshot_dict` projection, and for `TripBookingAgreement.accepted_offer`,
+ * which may be either that same snapshot or the compact agreement block that
+ * identifies the offer by `trip_offer_id` and carries a subset of these fields.
+ */
+export interface AcceptedOfferSnapshot extends TripOfferDetail {
+  trip_offer_id?: number | null;
+}
+
+/**
+ * Detail projection of a trip request as embedded in a trip-booking workspace.
+ *
+ * Mirrors the backend `req_dict` projection returned for
+ * `TripBookingWorkspace.trip_request`. Fields are optional/nullable so the type
+ * tolerates the tolerant `getattr(..., None)` serialization on the server.
+ */
+export interface TripRequestDetail {
+  id?: number | null;
+  request_code?: string | null;
+  destination?: string | null;
+  country?: string | null;
+  city?: string | null;
+  start_date?: string | null;
+  end_date?: string | null;
+  duration?: number | null;
+  adults?: number | null;
+  children?: number | null;
+  budget?: number | null;
+  ideal_budget?: number | null;
+  max_budget?: number | null;
+  currency?: string | null;
+  budget_currency?: string | null;
+  hotel_stars?: number | null;
+  meal_preference?: string | null;
+  transportation?: string | null;
+  travel_style?: string | null;
+  visa_required?: boolean | null;
+  special_requirements?: string | null;
+  notes?: string | null;
+  attachments?: string[] | null;
+  status?: string | null;
+  created_at?: string | null;
+}
+
+/**
+ * One party (customer or agency) in a booking agreement.
+ *
+ * The customer block carries `user_id` / `display_name` / `email`; the agency block
+ * carries `agency_id` / `name`. `full_name` is retained because the workspace
+ * agreement tab reads it as an optional fallback alongside `display_name`.
+ */
+export interface AgreementParty {
+  user_id?: number | null;
+  display_name?: string | null;
+  full_name?: string | null;
+  email?: string | null;
+  agency_id?: number | null;
+  name?: string | null;
+}
+
 export interface TripBooking {
   id: number;
   booking_code?: string | null;
@@ -950,8 +1062,8 @@ export interface TripBooking {
   trip_completed_at?: string | null;
   cancelled_at?: string | null;
   notes?: string | null;
-  offer_accepted?: Record<string, any> | null;
-  agreement?: Record<string, any> | null;
+  offer_accepted?: AcceptedOfferSnapshot | null;
+  agreement?: TripBookingAgreement | null;
   documents_count?: number | null;
   pending_documents_count?: number | null;
   payments_count?: number | null;
@@ -1052,39 +1164,67 @@ export interface TripBookingReview {
   user_display_name?: string | null;
 }
 
+/**
+ * A booking agreement.
+ *
+ * Returned by `GET /trip-bookings/{id}/agreement` (backend `schemas.TripBookingAgreement`)
+ * and reused for the two agreement-shaped payloads embedded in a trip-booking
+ * workspace: `TripBookingWorkspace.agreement_snapshot` (the frozen agreement JSON
+ * written at acceptance) and `TripBooking.agreement` (the lightweight summary the
+ * booking enrichment builds). Because those three payloads expose overlapping but
+ * not identical field sets, fields present in only some of them stay optional.
+ */
 export interface TripBookingAgreement {
-  booking_id: number;
-  booking_code: string;
-  customer?: Record<string, any> | null;
-  agency?: Record<string, any> | null;
+  booking_id?: number | null;
+  booking_code?: string | null;
+  customer?: AgreementParty | null;
+  agency?: AgreementParty | null;
   destination?: string | null;
   country?: string | null;
   city?: string | null;
+  /** Present on the agreement endpoint and the frozen snapshot. */
   travel_start_date?: string | null;
   travel_end_date?: string | null;
+  /** Present on the booking summary shape. */
+  start_date?: string | null;
+  end_date?: string | null;
   duration?: number | null;
-  accepted_offer?: Record<string, any> | null;
+  /** Present on the frozen snapshot. */
+  adults?: number | null;
+  children?: number | null;
+  accepted_offer?: AcceptedOfferSnapshot | null;
+  /** Present on the agreement endpoint and the frozen snapshot. */
   price?: number | null;
+  /** Present on the booking summary shape. */
+  total_price?: number | null;
   currency?: string | null;
+  /** Present on the frozen snapshot. */
+  ideal_budget?: number | null;
   included_services?: string | null;
   excluded_services?: string | null;
+  /** Present on the frozen snapshot. */
+  travel_program?: string | null;
+  activities?: string | null;
   terms?: string | null;
-  booking_status: string;
+  /** Present on the frozen snapshot. */
+  acceptance_date?: string | null;
+  /** Present on the agreement endpoint. */
+  booking_status?: string | null;
   accepted_at?: string | null;
-  booking_created_at: string;
+  booking_created_at?: string | null;
 }
 
 export interface TripBookingWorkspace {
   booking: TripBooking;
-  trip_request?: Record<string, any> | null;
-  trip_offer?: Record<string, any> | null;
+  trip_request?: TripRequestDetail | null;
+  trip_offer?: TripOfferDetail | null;
   timeline: TripBookingTimelineEvent[];
   documents: TripBookingDocument[];
   payments: TripBookingPaymentRecord[];
   checklist: TripBookingChecklistItem[];
   messages: TripBookingMessage[];
   review?: TripBookingReview | null;
-  agreement_snapshot?: Record<string, any> | null;
+  agreement_snapshot?: TripBookingAgreement | null;
 }
 
 export interface TripOfferMessage {

@@ -61,11 +61,11 @@ export default function AdminDashboard() {
           api.agencies.listApplications("pending_verification"),
           api.moderation.listCommunityPosts({ skip: 0, limit: 200, status: "pending_review" }),
           api.moderation.listLogs(0, 20),
-          (api.tripMarketplace as any).adminListRequests?.().catch(() => []),
-          (api.tripMarketplace as any).adminListOffers?.().catch(() => []),
-          (api.tripMarketplace as any).adminListBookings?.().catch(() => []),
+          api.tripMarketplace.adminListRequests().catch(() => []),
+          api.tripMarketplace.adminListOffers().catch(() => []),
+          api.tripMarketplace.adminListBookings().catch(() => []),
           api.bookings.getAll().catch(() => []),
-          api.blog.list({ limit: 1 }).catch(() => ({ total: 0, items: [] } as any)),
+          api.blog.list({ limit: 1 }).catch(() => []),
           (api.packages.listReviewsAdmin ? api.packages.listReviewsAdmin().catch(() => []) : Promise.resolve([])),
         ]);
 
@@ -76,12 +76,12 @@ export default function AdminDashboard() {
         const apps = appsRes.status === "fulfilled" ? appsRes.value : [];
         const pendingPosts = pendingPostsRes.status === "fulfilled" ? pendingPostsRes.value : [];
         const logs = logsRes.status === "fulfilled" ? logsRes.value : [];
-        const reqs = reqsRes.status === "fulfilled" ? ((reqsRes.value as any) || []) : [];
-        const offers = offersRes.status === "fulfilled" ? ((offersRes.value as any) || []) : [];
-        const tripBookings = tripBookingsRes.status === "fulfilled" ? ((tripBookingsRes.value as any) || []) : [];
-        const allBookings = allBookingsRes.status === "fulfilled" ? ((allBookingsRes.value as any) || []) : [];
-        const blog = blogRes.status === "fulfilled" ? ((blogRes.value as any) || { total: 0 }) : { total: 0 };
-        const reviews = reviewsRes.status === "fulfilled" ? ((reviewsRes.value as any) || []) : [];
+        const reqs = reqsRes.status === "fulfilled" ? (reqsRes.value || []) : [];
+        const offers = offersRes.status === "fulfilled" ? (offersRes.value || []) : [];
+        const tripBookings = tripBookingsRes.status === "fulfilled" ? (tripBookingsRes.value || []) : [];
+        const allBookings = allBookingsRes.status === "fulfilled" ? (allBookingsRes.value || []) : [];
+        const blog = blogRes.status === "fulfilled" ? (blogRes.value || []) : [];
+        const reviews = reviewsRes.status === "fulfilled" ? (reviewsRes.value || []) : [];
 
         const rejected = [
           userStatsRes, pkgsCountRes, agsCountRes, bookingsCountRes, appsRes, pendingPostsRes, logsRes,
@@ -106,14 +106,14 @@ export default function AdminDashboard() {
           const s = String(b.status || "").toLowerCase();
           if (s === "completed") completed += 1;
           if (/^(accepted|confirmed|in_progress|completed|paid|payment_received)$/.test(s)) {
-            revenue += toUsd(Number((b as any).offered_total_price ?? b.total_price ?? 0), (b as any).currency);
+            revenue += toUsd(Number(b.offered_total_price ?? b.total_price ?? 0), b.currency);
           }
         }
         for (const tb of tripBookings) {
           const s = String(tb.status || "").toLowerCase();
           if (s === "completed" || s === "confirmed") completed += 1;
           if (/^(accepted|confirmed|in_progress|completed|paid)$/.test(s)) {
-            revenue += toUsd(Number((tb as any).offer?.total_price ?? tb.total_price ?? 0), (tb as any).offer?.currency ?? tb.currency);
+            revenue += toUsd(Number(tb.total_price ?? 0), tb.currency);
           }
         }
 
@@ -130,14 +130,14 @@ export default function AdminDashboard() {
           pending_moderation: pendingPosts.length,
           custom_requests: Array.isArray(reqs) ? reqs.length : 0,
           active_offers: Array.isArray(offers)
-            ? offers.filter((o: any) =>
+            ? offers.filter((o) =>
                 /^(submitted|accepted|active|pending)$/.test(String(o.status || "").toLowerCase())
               ).length
             : 0,
           custom_bookings: Array.isArray(tripBookings) ? tripBookings.length : 0,
           completed_trips: completed,
           revenue_usd: revenue,
-          blog_articles: typeof blog.total === "number" ? blog.total : Array.isArray(blog) ? blog.length : 0,
+          blog_articles: blog.length,
         });
 
         setActivity({ recentUsers: userStats?.recent_users ?? [], recentLogs: logs.slice(0, 8) });
@@ -221,7 +221,7 @@ export default function AdminDashboard() {
           <CardHeader>
             <div className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Revenue (USD)</div>
             <CardTitle className="mt-1 text-2xl text-blue-600">
-              {loading ? "…" : formatMoney(counts.revenue_usd, "USD" as any)}
+              {loading ? "…" : formatMoney(counts.revenue_usd, "USD")}
             </CardTitle>
           </CardHeader>
         </Card>

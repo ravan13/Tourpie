@@ -178,9 +178,10 @@ export default function AgencyOverviewPage() {
     const monthKey = new Date().getMonth();
     const monthlyBookings: number[] = [];
     const monthlyRevenue: number[] = [];
-    if (analytics && typeof (analytics as any).revenue_by_month_total === "object" && Array.isArray((analytics as any).bookings_by_month_count)) {
-      monthlyBookings.push(...((analytics as any).bookings_by_month_count as number[]).slice(0, seriesLen));
-      monthlyRevenue.push(...((analytics as any).revenue_by_month_total as number[]).slice(0, seriesLen));
+    const analyticsRecord = analytics as unknown as Record<string, unknown>;
+    if (analytics && typeof analyticsRecord.revenue_by_month_total === "object" && Array.isArray(analyticsRecord.bookings_by_month_count)) {
+      monthlyBookings.push(...(analyticsRecord.bookings_by_month_count as number[]).slice(0, seriesLen));
+      monthlyRevenue.push(...(analyticsRecord.revenue_by_month_total as number[]).slice(0, seriesLen));
     } else {
       // Derived deterministic fallback anchored on current totals.
       const base = Math.max(1, Math.round(totalBookings / seriesLen));
@@ -218,7 +219,7 @@ export default function AgencyOverviewPage() {
         title: `Package Booking #${b.id} — ${b.status}`,
         sub: b.package?.title,
         href: `/dashboard/bookings`,
-        when: b.accepted_at || b.booking_date || (b as any).created_at || new Date().toISOString(),
+        when: b.accepted_at || b.booking_date || new Date().toISOString(),
       });
     }
     for (const o of tripOffers.slice(0, 8)) {
@@ -318,7 +319,7 @@ export default function AgencyOverviewPage() {
                   {agency?.status === "approved" ? "Verified Agency" : "Agency Overview"}
                 </p>
                 <h1 className="mt-2 text-3xl font-black leading-tight md:text-4xl">
-                  Welcome back, {agency?.name || (payload as any)?.full_name || "Team"}.
+                  Welcome back, {agency?.name || (typeof payload?.full_name === "string" ? payload.full_name : null) || "Team"}.
                 </h1>
                 <p className="mt-2 max-w-2xl text-sm text-white/70 md:text-base">
                   Here’s the state of your bookings, offers and requests today.

@@ -794,25 +794,25 @@ export default function DashboardTripBookingWorkspacePage() {
                       <div className="text-right">
                         <div className="text-3xl font-black text-gray-900">
                           {fmtPrice(
-                            (ofr as any).total_price ?? (ofr as any).price,
-                            (ofr as any).currency || booking.currency
+                            ofr.total_price ?? ofr.price,
+                            ofr.currency || booking.currency
                           )}
                         </div>
                         <div className="text-xs text-gray-500 font-semibold mt-1">
-                          Expires: {fmt((ofr as any).expires_at || (ofr as any).expiration_date)}
+                          Expires: {fmt(ofr.expires_at || ofr.expiration_date)}
                         </div>
                       </div>
                     </div>
                     <div className="grid sm:grid-cols-2 gap-4 text-sm">
                       {[
-                        ["Hotel", (ofr as any).hotel],
-                        ["Stars", (ofr as any).hotel_stars ? `${(ofr as any).hotel_stars} ★` : null],
-                        ["Room", (ofr as any).room_type],
-                        ["Meal Plan", (ofr as any).meal_plan],
-                        ["Flight", (ofr as any).flight],
-                        ["Transfer", (ofr as any).transfer],
-                        ["Visa Support", (ofr as any).visa],
-                        ["Insurance", (ofr as any).insurance],
+                        ["Hotel", ofr.hotel],
+                        ["Stars", ofr.hotel_stars ? `${ofr.hotel_stars} ★` : null],
+                        ["Room", ofr.room_type],
+                        ["Meal Plan", ofr.meal_plan],
+                        ["Flight", ofr.flight],
+                        ["Transfer", ofr.transfer],
+                        ["Visa Support", ofr.visa],
+                        ["Insurance", ofr.insurance],
                       ].map(([k, v]) =>
                         v ? (
                           <div key={k as string} className="rounded-2xl bg-gray-50/60 p-3 border border-gray-100">
@@ -822,9 +822,9 @@ export default function DashboardTripBookingWorkspacePage() {
                         ) : null
                       )}
                     </div>
-                    {["offer_description", "included_services", "excluded_services", "travel_program", "activities", "additional_benefits", "notes"].map(
+                    {(["offer_description", "included_services", "excluded_services", "travel_program", "activities", "additional_benefits", "notes"] as const).map(
                       (k) => {
-                        const v = (ofr as any)[k];
+                        const v = ofr[k];
                         if (!v) return null;
                         const title = k
                           .split("_")
@@ -844,16 +844,16 @@ export default function DashboardTripBookingWorkspacePage() {
                   <div className="bg-white rounded-[2.5rem] border border-gray-100 shadow-sm p-6 sm:p-8">
                     <div className="text-xs font-bold text-amber-600 uppercase tracking-wider">Trip Request</div>
                     <div className="text-2xl font-black text-gray-900 mt-1 mb-4">
-                      {(req as any).destination_country || (req as any).destination || "Request"}
+                      {(req as any).destination_country || req.destination || "Request"}
                     </div>
                     <div className="grid sm:grid-cols-2 gap-4 text-sm">
                       {[
-                        ["Code", (req as any).request_code || `#${(req as any).id}`],
+                        ["Code", req.request_code || `#${req.id}`],
                         ["Country", (req as any).destination_country],
                         ["City", (req as any).destination_city],
-                        ["Dates", `${fmtDate((req as any).start_date)} → ${fmtDate((req as any).end_date)}`],
+                        ["Dates", `${fmtDate(req.start_date)} → ${fmtDate(req.end_date)}`],
                         ["Travellers", (req as any).travelers_count || (req as any).people_count],
-                        ["Budget", (req as any).budget ? fmtPrice((req as any).budget, (req as any).currency) : null],
+                        ["Budget", req.budget ? fmtPrice(req.budget, req.currency) : null],
                       ].map(([k, v]) =>
                         v ? (
                           <div key={k} className="rounded-2xl bg-gray-50/60 p-3 border border-gray-100">
@@ -1503,7 +1503,7 @@ export default function DashboardTripBookingWorkspacePage() {
                     <Row
                       k="Total Price"
                       v={fmtPrice(
-                        agreement?.price ?? (agreement?.accepted_offer as any)?.total_price ?? booking.total_price,
+                        agreement?.price ?? agreement?.accepted_offer?.total_price ?? booking.total_price,
                         (agreement?.currency || booking.currency) as string | undefined
                       )}
                     />

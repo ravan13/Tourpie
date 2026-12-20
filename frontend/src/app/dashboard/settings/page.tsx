@@ -16,6 +16,8 @@ import { useCurrentUser } from "@/hooks/useCurrentUser";
 import { useEffect, useMemo, useState, type ChangeEvent, type ReactNode } from "react";
 import { useRouter } from "next/navigation";
 import { Button, Card, CardDescription, CardHeader, CardTitle, Input } from "@/components/ui";
+import PasswordInput from "@/components/PasswordInput";
+import PasswordRequirements from "@/components/PasswordRequirements";
 
 const AVATAR_ALLOWED_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 const AVATAR_ALLOWED_EXTENSIONS = new Set(["jpg", "jpeg", "png", "webp", "gif"]);
@@ -821,15 +823,16 @@ export default function SettingsPage() {
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                   <div>
                     <div className="text-xs font-black uppercase tracking-widest text-gray-400">{t("settings_current_password")}</div>
-                    <input value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} type="password" className="mt-2 w-full rounded-2xl border border-gray-200 bg-white px-4 py-3 font-bold text-gray-900" placeholder="••••••••" />
+                    <PasswordInput value={currentPassword} onChange={(e) => setCurrentPassword(e.target.value)} wrapperClassName="mt-2" inputClassName="w-full rounded-2xl border border-gray-200 bg-white px-4 py-3 font-bold text-gray-900" placeholder="••••••••" />
                   </div>
                   <div>
                     <div className="text-xs font-black uppercase tracking-widest text-gray-400">{t("settings_new_password")}</div>
-                    <input value={newPassword} onChange={(e) => setNewPassword(e.target.value)} type="password" className="mt-2 w-full rounded-2xl border border-gray-200 bg-white px-4 py-3 font-bold text-gray-900" placeholder="••••••••" />
+                    <PasswordInput value={newPassword} onChange={(e) => setNewPassword(e.target.value)} wrapperClassName="mt-2" inputClassName="w-full rounded-2xl border border-gray-200 bg-white px-4 py-3 font-bold text-gray-900" placeholder="••••••••" />
+                    <PasswordRequirements value={newPassword} />
                   </div>
                   <div>
                     <div className="text-xs font-black uppercase tracking-widest text-gray-400">{t("settings_confirm_password")}</div>
-                    <input value={newPasswordConfirm} onChange={(e) => setNewPasswordConfirm(e.target.value)} type="password" className="mt-2 w-full rounded-2xl border border-gray-200 bg-white px-4 py-3 font-bold text-gray-900" placeholder="••••••••" />
+                    <PasswordInput value={newPasswordConfirm} onChange={(e) => setNewPasswordConfirm(e.target.value)} wrapperClassName="mt-2" inputClassName="w-full rounded-2xl border border-gray-200 bg-white px-4 py-3 font-bold text-gray-900" placeholder="••••••••" />
                   </div>
                   <div className="flex items-end">
                     <button

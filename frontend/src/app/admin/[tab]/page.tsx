@@ -7,6 +7,8 @@ import { useLanguage } from "@/context/LanguageContext";
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import PasswordInput from "@/components/PasswordInput";
+import PasswordRequirements from "@/components/PasswordRequirements";
 
 function ActionIconButton({
   title,
@@ -3560,31 +3562,32 @@ function AdminSettings() {
           <div className="mt-4 grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <div className="text-xs font-black text-gray-400 uppercase tracking-widest">{t("settings_current_password")}</div>
-              <input
+              <PasswordInput
                 value={currentPassword}
                 onChange={(e) => setCurrentPassword(e.target.value)}
-                type="password"
-                className="mt-2 w-full bg-white border border-gray-200 rounded-2xl px-4 py-3 font-bold text-gray-900"
+                wrapperClassName="mt-2"
+                inputClassName="w-full bg-white border border-gray-200 rounded-2xl px-4 py-3 font-bold text-gray-900"
                 placeholder="••••••••"
               />
             </div>
             <div>
               <div className="text-xs font-black text-gray-400 uppercase tracking-widest">{t("settings_new_password")}</div>
-              <input
+              <PasswordInput
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
-                type="password"
-                className="mt-2 w-full bg-white border border-gray-200 rounded-2xl px-4 py-3 font-bold text-gray-900"
+                wrapperClassName="mt-2"
+                inputClassName="w-full bg-white border border-gray-200 rounded-2xl px-4 py-3 font-bold text-gray-900"
                 placeholder="••••••••"
               />
+              <PasswordRequirements value={newPassword} />
             </div>
             <div>
               <div className="text-xs font-black text-gray-400 uppercase tracking-widest">{t("settings_confirm_password")}</div>
-              <input
+              <PasswordInput
                 value={newPasswordConfirm}
                 onChange={(e) => setNewPasswordConfirm(e.target.value)}
-                type="password"
-                className="mt-2 w-full bg-white border border-gray-200 rounded-2xl px-4 py-3 font-bold text-gray-900"
+                wrapperClassName="mt-2"
+                inputClassName="w-full bg-white border border-gray-200 rounded-2xl px-4 py-3 font-bold text-gray-900"
                 placeholder="••••••••"
               />
             </div>

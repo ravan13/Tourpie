@@ -7,6 +7,8 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import Logo from "@/components/Logo";
+import PasswordInput from "@/components/PasswordInput";
+import PasswordRequirements from "@/components/PasswordRequirements";
 
 export default function AgencyRegisterPage() {
   const { t, language } = useLanguage();
@@ -218,14 +220,14 @@ export default function AgencyRegisterPage() {
               <label className="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">
                 {t("agency_register_password")}
               </label>
-              <input
+              <PasswordInput
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                type="password"
                 required
-                className="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
+                inputClassName="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
                 placeholder={t("agency_register_password_placeholder")}
               />
+              <PasswordRequirements value={password} />
             </div>
 
             <div className="bg-gray-50 border border-gray-100 rounded-2xl p-6">

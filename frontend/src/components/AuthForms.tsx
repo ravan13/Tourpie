@@ -4,6 +4,8 @@ import { useEffect, useMemo, useState } from "react";
 import { api, getRememberMePreference, loadCurrentUser, setSessionToken, syncCurrentUserProfile } from "@/lib/api";
 import { useLanguage } from "@/context/LanguageContext";
 import { useRouter } from "next/navigation";
+import PasswordInput from "@/components/PasswordInput";
+import PasswordRequirements from "@/components/PasswordRequirements";
 
 // Social login is disabled until the backend verifies real Google/Apple ID tokens.
 // The API endpoint `/users/social-login` responds 501 until that verification exists.
@@ -630,14 +632,14 @@ export default function AuthForms() {
               <label className="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">
                 {t("auth_password")}
               </label>
-              <input
+              <PasswordInput
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                type="password"
                 required
-                className="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
+                inputClassName="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
                 placeholder="••••••••"
               />
+              {mode !== "login" ? <PasswordRequirements value={password} /> : null}
               {mode === "login" ? (
                 <div className="mt-3 flex items-center justify-between gap-4">
                   <label className="inline-flex items-center gap-2 text-sm font-bold text-gray-600">
@@ -993,24 +995,23 @@ export default function AuthForms() {
 
             <div>
               <label className="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">{t("auth_new_password")}</label>
-              <input
+              <PasswordInput
                 value={resetNewPassword}
                 onChange={(e) => setResetNewPassword(e.target.value)}
-                type="password"
                 required
-                className="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
+                inputClassName="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
                 placeholder="••••••••"
               />
+              <PasswordRequirements value={resetNewPassword} />
             </div>
 
             <div>
               <label className="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">{t("auth_confirm_password")}</label>
-              <input
+              <PasswordInput
                 value={resetNewPasswordConfirm}
                 onChange={(e) => setResetNewPasswordConfirm(e.target.value)}
-                type="password"
                 required
-                className="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
+                inputClassName="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
                 placeholder="••••••••"
               />
             </div>

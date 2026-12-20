@@ -16,6 +16,94 @@ function parseNumber(value: string | null) {
   return Number.isFinite(n) && n >= 0 ? n : undefined;
 }
 
+type SamplePackage = {
+  id: number;
+  title: string;
+  destination: string;
+  country: string;
+  duration_days: number;
+  duration_nights: number;
+  price: number;
+  base_currency: "USD";
+  description: string;
+  image_url: string;
+};
+
+const SAMPLE_PACKAGES: SamplePackage[] = [
+  {
+    id: -1,
+    title: "Bali Island Escape",
+    destination: "Bali",
+    country: "Indonesia",
+    duration_days: 5,
+    duration_nights: 4,
+    price: 899,
+    base_currency: "USD",
+    description: "Beachfront resorts, emerald rice terraces and ancient temples on the Island of the Gods.",
+    image_url: "https://images.unsplash.com/photo-1537996194471-e657df975ab4?q=80&w=1200&auto=format&fit=crop",
+  },
+  {
+    id: -2,
+    title: "Dubai City Lights",
+    destination: "Dubai",
+    country: "UAE",
+    duration_days: 4,
+    duration_nights: 3,
+    price: 749,
+    base_currency: "USD",
+    description: "Skyline views, desert safaris and world-class shopping in the heart of the Emirates.",
+    image_url: "https://images.unsplash.com/photo-1512453979798-5ea266f8880c?q=80&w=1200&auto=format&fit=crop",
+  },
+  {
+    id: -3,
+    title: "Istanbul Two Continents",
+    destination: "Istanbul",
+    country: "Türkiye",
+    duration_days: 5,
+    duration_nights: 4,
+    price: 699,
+    base_currency: "USD",
+    description: "Bazaars, the Bosphorus and centuries of history where Europe meets Asia.",
+    image_url: "https://images.unsplash.com/photo-1524231757912-21f4fe3a7200?q=80&w=1200&auto=format&fit=crop",
+  },
+  {
+    id: -4,
+    title: "Paris Romantic Getaway",
+    destination: "Paris",
+    country: "France",
+    duration_days: 5,
+    duration_nights: 4,
+    price: 1190,
+    base_currency: "USD",
+    description: "The Eiffel Tower, riverside cafés and world-famous art in the City of Light.",
+    image_url: "https://images.unsplash.com/photo-1502602898657-3e91760cbb34?q=80&w=1200&auto=format&fit=crop",
+  },
+  {
+    id: -5,
+    title: "Tbilisi & Caucasus",
+    destination: "Tbilisi",
+    country: "Georgia",
+    duration_days: 4,
+    duration_nights: 3,
+    price: 549,
+    base_currency: "USD",
+    description: "Winding old-town lanes, warm hospitality and mountain views in Georgia's capital.",
+    image_url: "https://images.unsplash.com/photo-1565008576549-57569a49371d?q=80&w=1200&auto=format&fit=crop",
+  },
+  {
+    id: -6,
+    title: "Maldives Overwater Retreat",
+    destination: "Malé",
+    country: "Maldives",
+    duration_days: 6,
+    duration_nights: 5,
+    price: 2190,
+    base_currency: "USD",
+    description: "Private overwater villas, crystal-clear lagoons and unforgettable sunsets.",
+    image_url: "https://images.unsplash.com/photo-1514282401047-d79a71a590e8?q=80&w=1200&auto=format&fit=crop",
+  },
+];
+
 export default function ResultsPage() {
   const { t, currency, getPackagePriceAmount, formatPackageMoney } = useLanguage();
   const searchParams = useSearchParams();
@@ -182,10 +270,18 @@ export default function ResultsPage() {
           <div className="flex-1">
             <div className="flex flex-col md:flex-row justify-between items-start md:items-center mb-10 gap-4">
               <div className="text-gray-900">
-                <span className="text-3xl font-black">{filtered.length}</span>
-                <span className="text-gray-500 font-bold ml-2 uppercase tracking-widest text-sm">
-                  {t("results_packages_found")}
-                </span>
+                {!loading && filtered.length === 0 ? (
+                  <span className="text-2xl font-black uppercase tracking-widest">
+                    {t("results_sample_heading")}
+                  </span>
+                ) : (
+                  <>
+                    <span className="text-3xl font-black">{filtered.length}</span>
+                    <span className="text-gray-500 font-bold ml-2 uppercase tracking-widest text-sm">
+                      {t("results_packages_found")}
+                    </span>
+                  </>
+                )}
               </div>
               <select
                 value={sort}
@@ -305,18 +401,63 @@ export default function ResultsPage() {
                   );
                 })
               ) : (
-                <div className="bg-white rounded-[3rem] border border-dashed border-gray-200 py-32 text-center">
-                  <div className="text-7xl mb-8">🔍</div>
-                  <h2 className="text-3xl font-black text-gray-900 mb-4">{t("results_none_title")}</h2>
-                  <p className="text-gray-500 font-medium max-w-md mx-auto mb-10">
-                    {t("results_none_subtitle")}
-                  </p>
-                  <Link
-                    href="/"
-                    className="bg-blue-600 text-white px-10 py-4 rounded-2xl font-black shadow-xl shadow-blue-100 hover:-translate-y-1 transition-all"
-                  >
-                    {t("results_reset")}
-                  </Link>
+                <div className="space-y-8">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 bg-blue-50 border border-blue-100 rounded-[2rem] px-6 py-5">
+                    <p className="text-blue-900/90 font-semibold flex items-center gap-3">
+                      <span className="text-2xl">✨</span>
+                      {t("results_sample_notice")}
+                    </p>
+                    <Link
+                      href="/"
+                      className="shrink-0 text-sm font-black text-blue-600 hover:text-blue-700 uppercase tracking-widest"
+                    >
+                      {t("results_reset")}
+                    </Link>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+                    {SAMPLE_PACKAGES.map((pkg) => (
+                      <div
+                        key={pkg.id}
+                        className="bg-white rounded-[2rem] border border-gray-100 overflow-hidden flex flex-col hover:shadow-[0_32px_64px_-12px_rgba(0,0,0,0.1)] transition-all duration-500"
+                      >
+                        <div className="relative w-full h-52 overflow-hidden">
+                          <Image
+                            src={pkg.image_url}
+                            alt={`${pkg.destination}, ${pkg.country}`}
+                            fill
+                            className="object-cover"
+                            sizes="(max-width: 768px) 100vw, (max-width: 1024px) 50vw, 360px"
+                          />
+                          <div className="absolute top-4 left-4 bg-amber-400 text-amber-950 px-3 py-1 rounded-full text-[11px] font-black uppercase tracking-widest shadow">
+                            {t("results_sample_badge")}
+                          </div>
+                          <div className="absolute bottom-4 left-4 bg-white/90 backdrop-blur px-3 py-1.5 rounded-xl text-xs font-black text-blue-600 uppercase tracking-widest">
+                            {t("results_sample_duration", { days: pkg.duration_days, nights: pkg.duration_nights })}
+                          </div>
+                        </div>
+                        <div className="p-6 flex-1 flex flex-col">
+                          <div className="text-xs font-black text-blue-600 uppercase tracking-widest mb-2">
+                            📍 {pkg.destination}, {pkg.country}
+                          </div>
+                          <h3 className="text-xl font-black text-gray-900 mb-2">{pkg.title}</h3>
+                          <p className="text-sm text-gray-500 font-medium mb-5 flex-1">{pkg.description}</p>
+                          <div className="text-[11px] font-bold text-gray-400 uppercase tracking-widest">
+                            {t("results_sample_from")}
+                          </div>
+                          <div className="text-2xl font-black text-blue-600">{formatPackageMoney(pkg)}</div>
+                          <button
+                            type="button"
+                            disabled
+                            title={t("results_sample_badge")}
+                            className="mt-5 w-full bg-gray-100 text-gray-400 font-black py-3.5 rounded-2xl cursor-not-allowed"
+                          >
+                            {t("results_sample_cta")}
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

@@ -130,9 +130,15 @@ def create_booking(
     resolved_currency = _normalize_currency(getattr(booking, "currency", None)) or _normalize_currency(getattr(package, "base_currency", None)) or "USD"
     unit_price = _resolve_unit_price(package, resolved_currency)
     total_price = unit_price * booking.number_of_people
-    
+
+    # ``model_dump()`` already contains ``currency``; drop it so the resolved
+    # value below does not collide (would raise
+    # "got multiple values for keyword argument 'currency'").
+    booking_data = booking.model_dump()
+    booking_data.pop("currency", None)
+
     db_booking = models.Booking(
-        **booking.model_dump(), 
+        **booking_data,
         user_id=user.id,
         total_price=total_price,
         currency=resolved_currency,
@@ -173,8 +179,14 @@ def initiate_payment(
     total_price = unit_price * payload.number_of_people
     payment_reference = f"demo_{secrets.token_urlsafe(8)}"
 
+    # ``model_dump()`` already contains ``currency``; drop it so the resolved
+    # value below does not collide (would raise
+    # "got multiple values for keyword argument 'currency'").
+    payload_data = payload.model_dump()
+    payload_data.pop("currency", None)
+
     db_booking = models.Booking(
-        **payload.model_dump(),
+        **payload_data,
         user_id=user.id,
         total_price=total_price,
         currency=resolved_currency,

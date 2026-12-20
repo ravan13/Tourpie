@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { api, Package } from "@/lib/api";
+import { api, Booking, Package, getStoredToken } from "@/lib/api";
 import { useRouter } from "next/navigation";
 import { useLanguage } from "@/context/LanguageContext";
 
@@ -12,6 +12,7 @@ export default function BookingForm({ pkg }: { pkg: Package }) {
   const [additionalRequests, setAdditionalRequests] = useState("");
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
+  const [booking, setBooking] = useState<Booking | null>(null);
   const router = useRouter();
 
   const handleBooking = async () => {
@@ -20,7 +21,13 @@ export default function BookingForm({ pkg }: { pkg: Package }) {
       return;
     }
     if (!Number.isFinite(guests) || guests < 1) {
-      setMessage({ type: "error", text: t("booking_error_generic") });
+      setMessage({ type: "error", text: t("booking_error_guests") });
+      return;
+    }
+    // The booking-request endpoint requires authentication.
+    if (!getStoredToken()) {
+      setMessage({ type: "error", text: t("booking_error_login") });
+      router.push("/login");
       return;
     }
 
@@ -28,23 +35,43 @@ export default function BookingForm({ pkg }: { pkg: Package }) {
     setMessage(null);
 
     try {
-      await api.bookings.initiatePayment({
+      // Booking request only — payment is initiated after the agency confirms.
+      const created = await api.bookings.create({
         package_id: pkg.id,
         number_of_people: guests,
         travel_date: new Date(date).toISOString(),
         additional_requests: additionalRequests.trim() ? additionalRequests.trim() : null,
         currency,
       });
-      setMessage({ type: "success", text: t("booking_payment_initiated") });
-      setTimeout(() => {
-        router.push("/booking");
-      }, 1200);
-    } catch {
-      setMessage({ type: "error", text: t("booking_error_generic") });
+      setBooking(created);
+      setMessage({ type: "success", text: t("booking_success") });
+    } catch (err) {
+      setBooking(null);
+      setMessage({
+        type: "error",
+        text: err instanceof Error && err.message ? err.message : t("booking_error_generic"),
+      });
     } finally {
       setLoading(false);
     }
   };
+
+  if (booking) {
+    return (
+      <div className="bg-white rounded-3xl border border-gray-100 shadow-2xl p-8 sticky top-24">
+        <div className="mb-6 rounded-xl bg-green-50 p-4 text-sm font-bold text-green-700">
+          {t("booking_success")}
+        </div>
+        <div className="space-y-3 text-sm">
+          <div className="flex justify-between gap-4">
+            <span className="font-bold uppercase tracking-wider text-gray-400">{t("bookings_order", { id: booking.id })}</span>
+            <span className="font-bold text-gray-900">{t("bookings_status_pending")}</span>
+          </div>
+        </div>
+        <p className="mt-6 text-center text-xs text-gray-400">{t("booking_no_payment")}</p>
+      </div>
+    );
+  }
 
   return (
     <div className="bg-white rounded-3xl border border-gray-100 shadow-2xl p-8 sticky top-24">

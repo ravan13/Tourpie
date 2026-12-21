@@ -15,7 +15,7 @@ from the code.
 | Piece | Host | Runtime | Source root |
 |---|---|---|---|
 | API | Railway (Railpack builder) | Python 3.11 | `backend/` |
-| Frontend | Vercel | Node.js 20 (Next.js 15) | `frontend/` |
+| Frontend | Vercel | Node.js 24 (Next.js 15) | `frontend/` |
 | Database | Railway managed PostgreSQL | — | — |
 | Backup job | Railway (separate service) | Python 3.11 | `backend/` |
 
@@ -123,9 +123,9 @@ Set these on the Railway **API** service (and in `backend/.env` locally). Requir
 
 ### Runtime
 
-- **Node.js 20**, pinned in two places:
-  - [`frontend/.nvmrc`](../frontend/.nvmrc) → `20`
-  - [`frontend/package.json`](../frontend/package.json) → `"engines": { "node": "20.x" }`
+- **Node.js 24**, pinned in two places:
+  - [`frontend/.nvmrc`](../frontend/.nvmrc) → `24`
+  - [`frontend/package.json`](../frontend/package.json) → `"engines": { "node": "24.x" }`
 - Framework: **Next.js 15** (`^15.5.6`), React 19.
 
 ### Build & start

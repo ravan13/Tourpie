@@ -264,7 +264,7 @@ class VerificationCodeBruteForceTests(AttemptLimitBase):
     def test_reset_password_wrong_code_locked_out(self):
         user = make_user(password_reset_token_hash=_CODE_HASH, password_reset_expires_at=future())
         request = FakeRequest(ip="203.0.113.24")
-        payload = schemas.ResetPasswordRequest(email=user.email, code=WRONG_CODE, new_password="StrongPass1")
+        payload = schemas.ResetPasswordRequest(email=user.email, code=WRONG_CODE, new_password="StrongPass1!")
         for _ in range(users.AUTH_MAX_FAILED_PER_ACCOUNT):
             with self.assertRaises(HTTPException) as ctx:
                 users.reset_password(request, payload, FakeDb(user=user))
@@ -276,7 +276,7 @@ class VerificationCodeBruteForceTests(AttemptLimitBase):
 
     def test_reset_password_unknown_account_same_response(self):
         request = FakeRequest(ip="203.0.113.25")
-        payload = schemas.ResetPasswordRequest(email="nobody@example.com", code=WRONG_CODE, new_password="StrongPass1")
+        payload = schemas.ResetPasswordRequest(email="nobody@example.com", code=WRONG_CODE, new_password="StrongPass1!")
         with self.assertRaises(HTTPException) as ctx:
             users.reset_password(request, payload, FakeDb(user=None))
         self.assertEqual(ctx.exception.status_code, 400)
@@ -285,13 +285,13 @@ class VerificationCodeBruteForceTests(AttemptLimitBase):
     def test_reset_password_success_preserved(self):
         user = make_user(password_reset_token_hash=_CODE_HASH, password_reset_expires_at=future())
         request = FakeRequest(ip="203.0.113.26")
-        payload = schemas.ResetPasswordRequest(email=user.email, code=GOOD_CODE, new_password="StrongPass1")
+        payload = schemas.ResetPasswordRequest(email=user.email, code=GOOD_CODE, new_password="StrongPass1!")
         for _ in range(2):
             with self.assertRaises(HTTPException):
-                users.reset_password(request, schemas.ResetPasswordRequest(email=user.email, code=WRONG_CODE, new_password="StrongPass1"), FakeDb(user=user))
+                users.reset_password(request, schemas.ResetPasswordRequest(email=user.email, code=WRONG_CODE, new_password="StrongPass1!"), FakeDb(user=user))
         result = users.reset_password(request, payload, FakeDb(user=user))
         self.assertEqual(result, {"message": "ok"})
-        self.assertTrue(auth.verify_password("StrongPass1", user.hashed_password))
+        self.assertTrue(auth.verify_password("StrongPass1!", user.hashed_password))
         self.assertIsNone(user.password_reset_token_hash)
         self.assertNotIn(users._attempt_account_key("reset", user.email), users._attempt_windows)
 

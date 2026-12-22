@@ -8,7 +8,6 @@ import { useParams } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { useLanguage } from "@/context/LanguageContext";
 import { useRouter } from "next/navigation";
-import { demoMarketplacePackageMap } from "@/lib/demoMarketplaceData";
 import type { MarketplacePackage } from "@/lib/marketplace";
 import { getPackageDisplayDescription, getPackageDisplayDestination, getPackageDisplayTitle } from "@/lib/marketplace";
 import { useCurrentUser } from "@/hooks/useCurrentUser";
@@ -17,15 +16,37 @@ function sanitizeImageSrc(value: unknown) {
   return typeof value === "string" && value.trim() ? value.trim() : null;
 }
 
+const REVIEW_MAX_LENGTH = 1000;
+const REVIEWABLE_BOOKING_STATUSES = ["completed", "confirmed", "in_progress"];
+const DATE_LOCALES: Record<string, string> = {
+  en: "en-US",
+  ru: "ru-RU",
+  az: "az-AZ",
+  tr: "tr-TR",
+};
+
+function formatReviewDate(value: string | null | undefined, language: string) {
+  if (!value) return "";
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return "";
+  try {
+    return parsed.toLocaleDateString(DATE_LOCALES[language] || "en-US", {
+      year: "numeric",
+      month: "short",
+      day: "numeric",
+    });
+  } catch {
+    return parsed.toLocaleDateString("en-US", { year: "numeric", month: "short", day: "numeric" });
+  }
+}
+
 export default function PackageDetailsPage() {
   const { t, language } = useLanguage();
   const { user: me } = useCurrentUser();
   const params = useParams<{ id: string }>();
   const id = params?.id;
   const router = useRouter();
-  const seededPackage = id ? demoMarketplacePackageMap.get(Number(id)) : undefined;
   const resultsHref = useMemo(() => {
-    if (seededPackage) return "/marketplace";
     try {
       const raw = sessionStorage.getItem("tourpie:last_results_query") || "";
       const q = raw && raw.startsWith("?") ? raw : raw ? `?${raw}` : "";
@@ -33,100 +54,146 @@ export default function PackageDetailsPage() {
     } catch {
       return "/results";
     }
-  }, [seededPackage]);
+  }, []);
 
-  const [pkg, setPkg] = useState<MarketplacePackage | null>(seededPackage || null);
+  const [pkg, setPkg] = useState<MarketplacePackage | null>(null);
   const [reviews, setReviews] = useState<Review[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [status, setStatus] = useState<"loading" | "ready" | "not_found" | "error">("loading");
+  const [reloadKey, setReloadKey] = useState(0);
   const [favorite, setFavorite] = useState(false);
   const [savingFavorite, setSavingFavorite] = useState(false);
   const [startingChat, setStartingChat] = useState(false);
 
+  const [reviewRating, setReviewRating] = useState(0);
+  const [reviewComment, setReviewComment] = useState("");
+  const [reviewSubmitting, setReviewSubmitting] = useState(false);
+  const [reviewEligible, setReviewEligible] = useState(false);
+  const [reviewFeedback, setReviewFeedback] = useState<{ type: "success" | "error"; message: string } | null>(null);
+
   useEffect(() => {
+    let cancelled = false;
+
     const fetchDetails = async () => {
-      if (!id) return;
+      if (!id || !/^\d+$/.test(String(id))) {
+        setStatus("not_found");
+        setPkg(null);
+        setReviews([]);
+        return;
+      }
+
+      setStatus("loading");
       try {
-        setLoading(true);
         const [data, pkgReviews] = await Promise.all([
           api.packages.getOne(id),
           api.packages.getReviews(id),
         ]);
+        if (cancelled) return;
         setPkg(data);
         setReviews(pkgReviews);
+        setStatus("ready");
         const token = getStoredToken();
         if (token) {
           try {
             const favs = await api.favorites.list();
-            setFavorite(favs.some((f) => f.package_id === Number(id)));
+            if (!cancelled) setFavorite(favs.some((f) => f.package_id === Number(id)));
           } catch {
-            setFavorite(false);
+            if (!cancelled) setFavorite(false);
           }
         } else {
           try {
             const raw = localStorage.getItem("favorites");
             const ids = raw ? (JSON.parse(raw) as number[]) : [];
-            setFavorite(ids.includes(Number(id)));
+            if (!cancelled) setFavorite(ids.includes(Number(id)));
           } catch {
-            setFavorite(false);
+            if (!cancelled) setFavorite(false);
           }
         }
-      } catch {
-        setPkg(seededPackage || null);
+      } catch (error) {
+        if (cancelled) return;
+        const message = error instanceof Error ? error.message : "";
+        setPkg(null);
         setReviews([]);
-      } finally {
-        setLoading(false);
+        setStatus(/not found/i.test(message) ? "not_found" : "error");
       }
     };
     void fetchDetails();
-  }, [id, seededPackage]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [id, reloadKey]);
+
+  const retryLoad = () => setReloadKey((key) => key + 1);
+
+  const myReview = useMemo(
+    () => (me ? reviews.find((r) => r.user_id === me.id) || null : null),
+    [me, reviews]
+  );
+
+  useEffect(() => {
+    if (myReview) {
+      setReviewRating(Math.min(5, Math.max(1, Number(myReview.rating) || 0)));
+      setReviewComment(myReview.comment || "");
+    } else {
+      setReviewRating(0);
+      setReviewComment("");
+    }
+  }, [myReview?.id, myReview]);
+
+  useEffect(() => {
+    if (!me || !id) {
+      setReviewEligible(false);
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      try {
+        const bookings = await api.bookings.getMine();
+        if (cancelled) return;
+        const eligible = bookings.some(
+          (b) =>
+            b.package_id === Number(id) &&
+            REVIEWABLE_BOOKING_STATUSES.includes((b.status || "").toLowerCase())
+        );
+        setReviewEligible(eligible);
+      } catch {
+        if (!cancelled) setReviewEligible(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [id, me]);
 
   const displayPkg = useMemo(() => {
     if (!pkg) return null;
-    const packageCoverImage = sanitizeImageSrc(pkg.image_url);
-    const fallbackHighlights = [
-      t("details_highlight_1"),
-      t("details_highlight_2"),
-      t("details_highlight_3"),
-      t("details_highlight_4"),
-      t("details_highlight_5"),
-    ];
-    const fallbackImages = [
-      packageCoverImage || "https://images.unsplash.com/photo-1502791451862-7bd8c1df43a7?q=80&w=2000&auto=format&fit=crop",
-      "https://images.unsplash.com/photo-1537996194471-e657df975ab4?q=80&w=2000&auto=format&fit=crop",
-      "https://images.unsplash.com/photo-1552733407-5d5c46c3bb3b?q=80&w=2000&auto=format&fit=crop",
-    ];
-
-    const avg =
-      reviews.length > 0 ? reviews.reduce((sum, r) => sum + (r.rating || 0), 0) / reviews.length : null;
-    const seededRating = typeof pkg.marketplace_rating === "number" ? pkg.marketplace_rating : null;
-    const seededReviewCount = typeof pkg.marketplace_review_count === "number" ? pkg.marketplace_review_count : null;
-    const seededServices = pkg.included_services?.length ? pkg.included_services : null;
-    const displayTitle = getPackageDisplayTitle(pkg, language);
-    const displayDescription = getPackageDisplayDescription(pkg, language);
-    const displayDestination = getPackageDisplayDestination(pkg, language);
+    const coverImage = sanitizeImageSrc(pkg.image_url);
     const normalizedImages = (pkg.images || [])
       .map((image) => sanitizeImageSrc(image))
       .filter((image): image is string => Boolean(image));
     const galleryImages = Array.from(
-      { length: 3 },
-      (_, index) => normalizedImages[index] || fallbackImages[index] || fallbackImages[0]
+      new Set([coverImage, ...normalizedImages].filter((image): image is string => Boolean(image)))
     );
-    const primaryImage = galleryImages[0] || fallbackImages[0];
-    const secondaryImages = galleryImages.slice(1, 3).filter(Boolean);
+    const primaryImage = galleryImages[0] || null;
+    const secondaryImages = galleryImages.slice(1, 3);
+
+    const seededServices = pkg.included_services?.length ? pkg.included_services : null;
+    const realHighlights = (pkg.highlights || []).filter((item) => typeof item === "string" && item.trim());
+    const displayTitle = getPackageDisplayTitle(pkg, language);
+    const displayDescription = getPackageDisplayDescription(pkg, language);
+    const displayDestination = getPackageDisplayDestination(pkg, language);
 
     return {
       ...pkg,
       title: displayTitle,
       description: displayDescription,
       destination: displayDestination,
-      rating: avg ? Number(avg.toFixed(1)) : seededRating || 4.8,
-      reviews: reviews.length || seededReviewCount || 124,
-      highlights: seededServices ? seededServices : pkg.highlights?.length ? pkg.highlights : fallbackHighlights,
+      highlights: seededServices ?? realHighlights,
       images: galleryImages,
       primaryImage,
       secondaryImages,
     };
-  }, [language, pkg, reviews, t]);
+  }, [language, pkg]);
 
   const getReviewIdentity = (review: Review) => {
     const resolved =
@@ -143,11 +210,171 @@ export default function PackageDetailsPage() {
     };
   };
 
+  const starLabels = [
+    t("reviews_star_1"),
+    t("reviews_star_2"),
+    t("reviews_star_3"),
+    t("reviews_star_4"),
+    t("reviews_star_5"),
+  ];
+
+  const reviewsAverage = useMemo(() => {
+    if (reviews.length === 0) return null;
+    const sum = reviews.reduce((acc, r) => acc + (Number(r.rating) || 0), 0);
+    return Number((sum / reviews.length).toFixed(1));
+  }, [reviews]);
+
+  const reviewOverLimit = reviewComment.length > REVIEW_MAX_LENGTH;
+  const reviewCharsRemaining = REVIEW_MAX_LENGTH - reviewComment.length;
+
+  const submitReview = async () => {
+    setReviewFeedback(null);
+    if (!getStoredToken()) {
+      router.push("/login");
+      return;
+    }
+    if (!id) return;
+
+    const safeRating = Math.min(5, Math.max(1, Math.round(Number(reviewRating) || 0)));
+    if (!reviewRating || safeRating < 1) {
+      setReviewFeedback({ type: "error", message: t("reviews_rating_required") });
+      return;
+    }
+    const trimmedComment = reviewComment.trim();
+    if (trimmedComment.length > REVIEW_MAX_LENGTH) {
+      setReviewFeedback({ type: "error", message: t("reviews_comment_too_long", { max: REVIEW_MAX_LENGTH }) });
+      return;
+    }
+
+    const wasEditing = Boolean(myReview);
+    setReviewSubmitting(true);
+    try {
+      const saved = await api.packages.createReview(Number(id), safeRating, trimmedComment || null);
+      if (saved?.is_hidden) {
+        setReviewFeedback({ type: "error", message: t("reviews_pending_moderation") });
+      } else {
+        setReviewFeedback({
+          type: "success",
+          message: wasEditing ? t("reviews_update_success") : t("reviews_submit_success"),
+        });
+      }
+      try {
+        const fresh = await api.packages.getReviews(id);
+        setReviews(fresh);
+      } catch {
+        setReviews((prev) => [saved, ...prev.filter((r) => r.user_id !== saved.user_id)]);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "";
+      if (/booking required/i.test(message)) {
+        setReviewFeedback({ type: "error", message: t("reviews_booking_required") });
+      } else if (/not authenticated|unauthenticated|401/i.test(message)) {
+        setReviewFeedback({ type: "error", message: t("reviews_login_required") });
+      } else {
+        setReviewFeedback({ type: "error", message: t("reviews_submit_error") });
+      }
+    } finally {
+      setReviewSubmitting(false);
+    }
+  };
+
+  const renderRatingField = () => (
+    <fieldset className="border-0 p-0">
+      <legend className="text-xs font-black uppercase tracking-[0.2em] text-gray-400">{t("reviews_your_rating")}</legend>
+      <div className="mt-3 flex items-center gap-1" role="radiogroup" aria-label={t("reviews_your_rating")}>
+        {[1, 2, 3, 4, 5].map((value) => (
+          <button
+            key={value}
+            type="button"
+            role="radio"
+            aria-checked={reviewRating === value}
+            aria-label={t("reviews_star_aria", { value })}
+            onClick={() => setReviewRating(value)}
+            className="rounded-lg p-1 transition focus:outline-none focus-visible:ring-2 focus-visible:ring-[#022A6B] focus-visible:ring-offset-2"
+          >
+            <svg
+              className={`h-9 w-9 transition ${value <= reviewRating ? "text-amber-400" : "text-gray-300"}`}
+              fill="currentColor"
+              viewBox="0 0 24 24"
+              aria-hidden="true"
+            >
+              <path d="M12 2.5l2.94 6.36 6.96.62-5.26 4.61 1.56 6.81L12 17.77l-6.2 3.13 1.56-6.81L2.1 9.48l6.96-.62L12 2.5z" />
+            </svg>
+          </button>
+        ))}
+      </div>
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-sm font-bold">
+        <span className={reviewRating ? "text-[#022A6B]" : "text-gray-400"}>
+          {reviewRating ? t("reviews_selected_rating", { rating: reviewRating }) : t("reviews_rating_required")}
+        </span>
+        {reviewRating ? (
+          <span className="rounded-full bg-amber-50 px-3 py-1 text-xs font-black text-amber-600">
+            {starLabels[reviewRating - 1]}
+          </span>
+        ) : null}
+      </div>
+    </fieldset>
+  );
+
+  const renderCommentField = () => (
+    <label className="mt-6 block">
+      <span className="text-xs font-black uppercase tracking-[0.2em] text-gray-400">{t("reviews_comment_label")}</span>
+      <textarea
+        value={reviewComment}
+        onChange={(e) => setReviewComment(e.target.value)}
+        rows={4}
+        placeholder={t("reviews_comment_placeholder")}
+        className={`mt-3 w-full resize-y rounded-2xl border bg-gray-50 px-4 py-3 font-medium text-gray-900 outline-none transition focus:bg-white ${
+          reviewOverLimit ? "border-red-300 focus:border-red-400" : "border-gray-200 focus:border-[#022A6B]"
+        }`}
+      />
+      <span className="mt-2 flex items-center justify-between text-xs font-bold">
+        <span className={reviewOverLimit ? "text-red-600" : "text-gray-400"}>
+          {t("reviews_chars_remaining", { count: Math.max(0, reviewCharsRemaining) })}
+        </span>
+        <span className={reviewOverLimit ? "text-red-600" : "text-gray-400"}>
+          {reviewComment.length}/{REVIEW_MAX_LENGTH}
+        </span>
+      </span>
+    </label>
+  );
+
+  const renderFeedback = () =>
+    reviewFeedback ? (
+      <p
+        role="status"
+        aria-live="polite"
+        className={`mt-4 rounded-2xl px-4 py-3 text-sm font-bold ${
+          reviewFeedback.type === "success"
+            ? "bg-emerald-50 text-emerald-700"
+            : "bg-red-50 text-red-600"
+        }`}
+      >
+        {reviewFeedback.message}
+      </p>
+    ) : null;
+
   return (
     <div className="max-w-7xl mx-auto px-4 py-12">
-      {loading ? (
+      {status === "loading" ? (
         <div className="py-20 text-center font-bold text-gray-500">{t("common_loading")}</div>
-      ) : !displayPkg ? (
+      ) : status === "error" ? (
+        <div className="py-20 text-center">
+          <h1 className="text-2xl font-black mb-4 text-gray-900">{t("common_backend_offline")}</h1>
+          <div className="flex flex-wrap items-center justify-center gap-4">
+            <button
+              type="button"
+              onClick={retryLoad}
+              className="rounded-2xl bg-blue-600 px-6 py-3 font-black text-white transition hover:bg-blue-700"
+            >
+              {t("common_try_again")}
+            </button>
+            <Link href="/" className="text-blue-600 hover:underline font-bold">
+              {t("details_back_home")}
+            </Link>
+          </div>
+        </div>
+      ) : status !== "ready" || !displayPkg ? (
         <div className="py-20 text-center">
           <h1 className="text-2xl font-black mb-4 text-gray-900">{t("details_not_found_title")}</h1>
           <Link href="/" className="text-blue-600 hover:underline font-bold">
@@ -208,11 +435,17 @@ export default function PackageDetailsPage() {
             </button>
           </div>
           <div className="mb-8 flex flex-wrap items-center gap-3 sm:gap-4">
-            <div className="flex items-center text-yellow-400">
-              {"★".repeat(5)}
-              <span className="ml-2 text-gray-900 font-bold">{displayPkg.rating}</span>
-            </div>
-            <span className="text-gray-400">{t("details_reviews", { count: displayPkg.reviews })}</span>
+            {reviewsAverage !== null ? (
+              <>
+                <div className="flex items-center text-yellow-400">
+                  {"★".repeat(5)}
+                  <span className="ml-2 text-gray-900 font-bold">{reviewsAverage}</span>
+                </div>
+                <span className="text-gray-400">{t("details_reviews", { count: reviews.length })}</span>
+              </>
+            ) : (
+              <span className="text-gray-500 font-medium">{t("reviews_none_title")}</span>
+            )}
             <span className="text-gray-300">|</span>
             <span className="text-gray-600 font-medium">{displayPkg.destination}</span>
             <span className="text-gray-300">|</span>
@@ -220,43 +453,47 @@ export default function PackageDetailsPage() {
           </div>
 
           {/* Image Gallery */}
-          <div className="mb-12 grid grid-cols-1 gap-4 md:grid-cols-2 md:h-[500px]">
-            <div className="relative aspect-[16/10] overflow-hidden rounded-2xl shadow-lg md:h-full md:aspect-auto">
-              <Image
-                src={displayPkg.primaryImage}
-                alt={displayPkg.title}
-                fill
-                className="object-cover"
-                sizes="(max-width: 768px) 100vw, 50vw"
-              />
+          {displayPkg.primaryImage ? (
+            <div className="mb-12 grid grid-cols-1 gap-4 md:grid-cols-2 md:h-[500px]">
+              <div className="relative aspect-[16/10] overflow-hidden rounded-2xl shadow-lg md:h-full md:aspect-auto">
+                <Image
+                  src={displayPkg.primaryImage}
+                  alt={displayPkg.title}
+                  fill
+                  className="object-cover"
+                  sizes="(max-width: 768px) 100vw, 50vw"
+                />
+              </div>
+              <div className="hidden h-full md:grid md:grid-rows-2 md:gap-4">
+                {displayPkg.secondaryImages.map((imageSrc, index) => (
+                  <div key={`${imageSrc}-${index}`} className="relative h-full rounded-2xl overflow-hidden shadow-lg">
+                    <Image src={imageSrc} alt={displayPkg.title} fill className="object-cover" sizes="25vw" />
+                  </div>
+                ))}
+              </div>
             </div>
-            <div className="hidden h-full md:grid md:grid-rows-2 md:gap-4">
-              {displayPkg.secondaryImages.map((imageSrc, index) => (
-                <div key={`${imageSrc}-${index}`} className="relative h-full rounded-2xl overflow-hidden shadow-lg">
-                  <Image src={imageSrc} alt={displayPkg.title} fill className="object-cover" sizes="25vw" />
-                </div>
-              ))}
-            </div>
-          </div>
+          ) : null}
 
           <div className="prose prose-lg max-w-none mb-12">
             <h2 className="text-2xl font-bold mb-4">{t("details_about")}</h2>
             <p className="text-gray-600 leading-relaxed">{displayPkg.description}</p>
           </div>
 
-          <div className="mb-12">
-            <h2 className="text-2xl font-bold mb-6">{t("details_included")}</h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {displayPkg.highlights.map((item, i) => (
-                <div key={i} className="flex items-center gap-3 p-4 bg-blue-50 rounded-xl">
-                  <svg className="w-5 h-5 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
-                  </svg>
-                  <span className="font-semibold text-gray-700">{item}</span>
-                </div>
-              ))}
+          {displayPkg.highlights.length > 0 ? (
+            <div className="mb-12">
+              <h2 className="text-2xl font-bold mb-6">{t("details_included")}</h2>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {displayPkg.highlights.map((item, i) => (
+                  <div key={i} className="flex items-center gap-3 p-4 bg-blue-50 rounded-xl">
+                    <svg className="w-5 h-5 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
+                    </svg>
+                    <span className="font-semibold text-gray-700">{item}</span>
+                  </div>
+                ))}
+              </div>
             </div>
-          </div>
+          ) : null}
 
           {displayPkg.agency ? (
             <div className="mb-12">
@@ -319,36 +556,127 @@ export default function PackageDetailsPage() {
             </div>
           ) : null}
 
-          {reviews.length > 0 ? (
-            <div className="mb-12">
-              <h2 className="text-2xl font-bold mb-6">{t("details_reviews_section")}</h2>
+          <div className="mb-12">
+            <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
+              <h2 className="text-2xl font-bold">{t("details_reviews_section")}</h2>
+              {reviewsAverage !== null ? (
+                <div className="flex items-center gap-3 rounded-2xl bg-amber-50 px-4 py-2">
+                  <span className="text-2xl font-black text-amber-500">{reviewsAverage}</span>
+                  <div className="leading-tight">
+                    <div className="text-amber-400" aria-hidden="true">
+                      {Array.from({ length: 5 }).map((_, i) => (
+                        <span key={i}>{i < Math.round(reviewsAverage) ? "★" : "☆"}</span>
+                      ))}
+                    </div>
+                    <p className="text-xs font-bold text-amber-700">
+                      {t("reviews_average")}
+                      <span className="mx-1 text-amber-300">·</span>
+                      {t("details_reviews", { count: reviews.length })}
+                    </p>
+                  </div>
+                </div>
+              ) : null}
+            </div>
+
+            {/* Review submission */}
+            <div className="mb-6 rounded-2xl border border-gray-100 bg-white p-6 shadow-sm">
+              {!me ? (
+                <div className="flex flex-col items-start gap-4 sm:flex-row sm:items-center sm:justify-between">
+                  <p className="font-bold text-gray-700">{t("reviews_login_required")}</p>
+                  <Link
+                    href="/login"
+                    className="inline-flex shrink-0 items-center justify-center rounded-2xl bg-[#022A6B] px-5 py-3 text-sm font-black text-white transition hover:bg-[#0B4BB8]"
+                  >
+                    {t("reviews_login_cta")}
+                  </Link>
+                </div>
+              ) : myReview || reviewEligible ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void submitReview();
+                  }}
+                >
+                  <h3 className="text-xl font-black text-gray-900">
+                    {myReview ? t("reviews_edit_heading") : t("reviews_rate_heading")}
+                  </h3>
+                  <p className="mt-1 text-sm font-medium text-gray-500">{t("reviews_rate_subtitle")}</p>
+
+                  <div className="mt-5">{renderRatingField()}</div>
+                  {renderCommentField()}
+                  {renderFeedback()}
+
+                  <button
+                    type="submit"
+                    disabled={reviewSubmitting || !reviewRating || reviewOverLimit}
+                    className={`mt-5 inline-flex w-full items-center justify-center rounded-2xl px-6 py-3.5 text-sm font-black text-white transition sm:w-auto ${
+                      reviewSubmitting || !reviewRating || reviewOverLimit
+                        ? "cursor-not-allowed bg-gray-300"
+                        : "bg-[#022A6B] hover:bg-[#0B4BB8]"
+                    }`}
+                  >
+                    {reviewSubmitting
+                      ? t("reviews_submitting")
+                      : myReview
+                        ? t("reviews_update")
+                        : t("reviews_submit")}
+                  </button>
+                </form>
+              ) : (
+                <p className="font-bold text-gray-600">{t("reviews_booking_required")}</p>
+              )}
+            </div>
+
+            {/* Reviews list */}
+            {reviews.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-gray-200 bg-white p-8 text-center">
+                <p className="text-lg font-black text-gray-900">{t("reviews_none_title")}</p>
+                <p className="mt-2 text-sm text-gray-500">{t("reviews_none_subtitle")}</p>
+              </div>
+            ) : (
               <div className="space-y-4">
                 {reviews.slice(0, 3).map((r) => {
                   const identity = getReviewIdentity(r);
+                  const isMine = Boolean(me && r.user_id === me.id);
                   return (
-                  <div key={r.id} className="bg-white border border-gray-100 rounded-2xl p-6">
-                    <div className="flex items-center justify-between gap-4">
-                      <div className="flex items-center gap-3 min-w-0">
-                        {identity.avatarUrl ? (
-                          <Image src={identity.avatarUrl} alt={identity.name} width={44} height={44} className="w-11 h-11 rounded-2xl object-cover" />
-                        ) : (
-                          <div className="w-11 h-11 rounded-2xl bg-gray-900 text-white flex items-center justify-center font-black shrink-0">
-                            {identity.name.charAt(0)}
+                    <div key={r.id} className="bg-white border border-gray-100 rounded-2xl p-6">
+                      <div className="flex items-start justify-between gap-4">
+                        <div className="flex items-center gap-3 min-w-0">
+                          {identity.avatarUrl ? (
+                            <Image src={identity.avatarUrl} alt={identity.name} width={44} height={44} className="w-11 h-11 rounded-2xl object-cover" />
+                          ) : (
+                            <div className="w-11 h-11 rounded-2xl bg-gray-900 text-white flex items-center justify-center font-black shrink-0">
+                              {identity.name.charAt(0)}
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <p className="truncate font-bold text-gray-900">
+                              {identity.name}
+                              {isMine ? (
+                                <span className="ml-2 rounded-full bg-blue-50 px-2 py-0.5 text-[11px] font-black text-blue-600">
+                                  {t("reviews_your_review_badge")}
+                                </span>
+                              ) : null}
+                            </p>
+                            <p className="text-xs font-medium text-gray-400">{formatReviewDate(r.created_at, language)}</p>
                           </div>
-                        )}
-                        <p className="font-bold text-gray-900">
-                          {t("details_review_by", { name: identity.name })}
-                        </p>
+                        </div>
+                        <div className="shrink-0 text-right">
+                          <div className="text-amber-400" aria-hidden="true">
+                            {Array.from({ length: 5 }).map((_, i) => (
+                              <span key={i}>{i < Math.round(Number(r.rating) || 0) ? "★" : "☆"}</span>
+                            ))}
+                          </div>
+                          <p className="text-xs font-bold text-gray-400">{r.rating}/5</p>
+                        </div>
                       </div>
-                      <p className="font-bold text-yellow-500">{r.rating}/5</p>
+                      {r.comment ? <p className="mt-3 whitespace-pre-line text-gray-600">{r.comment}</p> : null}
                     </div>
-                    {r.comment ? <p className="text-gray-600 mt-3">{r.comment}</p> : null}
-                  </div>
                   );
                 })}
               </div>
-            </div>
-          ) : null}
+            )}
+          </div>
         </div>
 
         {/* Right: Booking Card */}

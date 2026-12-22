@@ -582,10 +582,21 @@ class BookingAdminSetStatusRequest(BaseModel):
     note: Optional[str] = None
 
 # Review Schemas
+REVIEW_COMMENT_MAX_LENGTH = 1000
+
 class ReviewBase(BaseModel):
     package_id: int
     rating: int
     comment: Optional[str] = None
+
+    @field_validator("comment")
+    @classmethod
+    def _validate_comment_length(cls, v):
+        if v is None:
+            return v
+        if len(v) > REVIEW_COMMENT_MAX_LENGTH:
+            raise ValueError(f"Comment must be {REVIEW_COMMENT_MAX_LENGTH} characters or fewer")
+        return v
 
 class ReviewCreate(ReviewBase):
     pass

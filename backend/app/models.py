@@ -383,6 +383,7 @@ class Booking(Base):
 
 class Review(Base):
     __tablename__ = "reviews"
+    __table_args__ = (Index("uq_reviews_user_package", "user_id", "package_id", unique=True),)
 
     id = Column(Integer, primary_key=True)
     user_id = Column(Integer, ForeignKey("users.id"), index=True)

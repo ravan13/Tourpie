@@ -53,8 +53,8 @@ export type RankingMaps = {
 export type CompanySummary = {
   agency: MarketplaceAgency;
   packageCount: number;
-  rating: number;
-  reviewCount: number;
+  rating: number | null;
+  reviewCount: number | null;
   verified: boolean;
   coverImage: string;
   logoUrl?: string;
@@ -178,43 +178,44 @@ export function getAgencySocialLinks(agency?: MarketplaceAgency | null) {
   return agency?.social_links || {};
 }
 
-export function getAgencyRating(agency: MarketplaceAgency | undefined, companyPackages: MarketplacePackage[], rankings: RankingMaps) {
-  if (agency?.marketplace_rating) return agency.marketplace_rating;
-  const totalRating = companyPackages.reduce((sum, pkg) => sum + getPackageRating(pkg, rankings.topRatedRanks), 0);
-  return Number((totalRating / Math.max(1, companyPackages.length)).toFixed(1));
+export function getAgencyRating(agency: MarketplaceAgency | undefined, companyPackages: MarketplacePackage[], rankings: RankingMaps): number | null {
+  if (typeof agency?.marketplace_rating === "number" && Number.isFinite(agency.marketplace_rating)) {
+    return agency.marketplace_rating;
+  }
+  const rated = companyPackages
+    .map((pkg) => getPackageRating(pkg, rankings.topRatedRanks))
+    .filter((value): value is number => value !== null);
+  if (rated.length === 0) return null;
+  return Number((rated.reduce((sum, value) => sum + value, 0) / rated.length).toFixed(1));
 }
 
-export function getAgencyReviewCount(agency: MarketplaceAgency | undefined, companyPackages: MarketplacePackage[], rankings: RankingMaps) {
-  if (agency?.marketplace_review_count) return agency.marketplace_review_count;
-  return companyPackages.reduce((sum, pkg) => sum + getPackageReviewCount(pkg, rankings), 0);
+export function getAgencyReviewCount(agency: MarketplaceAgency | undefined, companyPackages: MarketplacePackage[], rankings: RankingMaps): number | null {
+  if (typeof agency?.marketplace_review_count === "number" && Number.isFinite(agency.marketplace_review_count)) {
+    return agency.marketplace_review_count;
+  }
+  const counts = companyPackages
+    .map((pkg) => getPackageReviewCount(pkg, rankings))
+    .filter((value): value is number => value !== null);
+  if (counts.length === 0) return null;
+  return counts.reduce((sum, value) => sum + value, 0);
 }
 
 export function getPackagePrimaryImage(pkg: MarketplacePackage) {
   return pkg.images?.[0] || pkg.image_url || MARKETPLACE_FALLBACK_IMAGE;
 }
 
-export function getPackageRating(pkg: MarketplacePackage, topRatedRanks: Map<number, number>) {
+export function getPackageRating(pkg: MarketplacePackage, _topRatedRanks?: Map<number, number>): number | null {
   if (typeof pkg.marketplace_rating === "number" && Number.isFinite(pkg.marketplace_rating)) {
     return clamp(Number(pkg.marketplace_rating.toFixed(1)), 1, 5);
   }
-  const ranked = topRatedRanks.get(pkg.id);
-  if (typeof ranked === "number") {
-    return clamp(Number((4.95 - ranked * 0.06).toFixed(1)), 4.1, 5);
-  }
-  if (typeof pkg.hotel_rating === "number" && Number.isFinite(pkg.hotel_rating)) {
-    return clamp(Number(pkg.hotel_rating.toFixed(1)), 1, 5);
-  }
-  return Number((4.3 + (pkg.id % 6) * 0.1).toFixed(1));
+  return null;
 }
 
-export function getPackageReviewCount(pkg: MarketplacePackage, rankings: RankingMaps) {
+export function getPackageReviewCount(pkg: MarketplacePackage, _rankings?: RankingMaps): number | null {
   if (typeof pkg.marketplace_review_count === "number" && Number.isFinite(pkg.marketplace_review_count)) {
-    return Math.round(pkg.marketplace_review_count);
+    return Math.max(0, Math.round(pkg.marketplace_review_count));
   }
-  const trendingBoost = rankings.trendingRanks.has(pkg.id) ? 120 - rankings.trendingRanks.get(pkg.id)! * 5 : 0;
-  const topRatedBoost = rankings.topRatedRanks.has(pkg.id) ? 90 - rankings.topRatedRanks.get(pkg.id)! * 4 : 0;
-  const base = 18 + (pkg.capacity || 0) * 3 + (pkg.id % 17);
-  return Math.max(12, Math.round(base + trendingBoost + topRatedBoost));
+  return null;
 }
 
 export function getDiscountedPackagePrice(pkg: MarketplacePackage) {
@@ -234,8 +235,8 @@ export function getPackageAvailableDateRanges(pkg: MarketplacePackage) {
 
 export function getPackagePopularityScore(pkg: MarketplacePackage, rankings: RankingMaps) {
   const trendingRank = rankings.trendingRanks.get(pkg.id);
-  const rating = getPackageRating(pkg, rankings.topRatedRanks);
-  const reviews = getPackageReviewCount(pkg, rankings);
+  const rating = getPackageRating(pkg, rankings.topRatedRanks) ?? 0;
+  const reviews = getPackageReviewCount(pkg, rankings) ?? 0;
   const trendingScore = typeof trendingRank === "number" ? 150 - trendingRank * 8 : 0;
   return rating * 30 + reviews + trendingScore + (pkg.capacity || 0);
 }
@@ -303,7 +304,7 @@ export function buildCompanySummaries(
   return companies.sort(
     (a, b) =>
       b.packageCount - a.packageCount ||
-      b.rating - a.rating ||
+      (b.rating ?? 0) - (a.rating ?? 0) ||
       getAgencyDisplayName(a.agency, language).localeCompare(getAgencyDisplayName(b.agency, language))
   );
 }

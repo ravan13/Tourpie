@@ -23,6 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app import models, schemas  # noqa: E402
 from app.routers import community, packages  # noqa: E402
 
 NOW = datetime.datetime(2026, 6, 1, 12, 0, 0, tzinfo=datetime.timezone.utc)
@@ -165,6 +166,46 @@ class ReviewAuthorRedactionTests(unittest.TestCase):
         result = packages.get_package_reviews(package_id=1, db=db)
 
         self.assertIsNone(result[0].user)
+
+
+class ReviewOrmRelationshipRegressionTests(unittest.TestCase):
+    """Regression: ``get_package_reviews`` must not assign a Pydantic model to
+    the ORM ``Review.user`` relationship.
+
+    Real mapped instances are used here (unlike the ``SimpleNamespace`` stubs
+    above) because the defect only surfaces with SQLAlchemy instrumentation:
+    assigning a ``UserPublic`` to ``Review.user``, which declares
+    ``back_populates="reviews"``, raises
+    ``AttributeError: 'UserPublic' object has no attribute '_sa_instance_state'``.
+    """
+
+    def test_real_orm_relationship_is_not_overwritten(self):
+        author = models.User(
+            id=200,
+            email="ann@example.com",
+            full_name="Ann Lee",
+            avatar_url="https://cdn.example.com/ann.png",
+        )
+        review = models.Review(
+            id=7,
+            user_id=200,
+            package_id=1,
+            rating=5,
+            comment="Great trip",
+            is_hidden=False,
+            created_at=NOW,
+        )
+        review.user = author
+        db = FakeDb([[types.SimpleNamespace(id=1)], [review]])
+
+        result = packages.get_package_reviews(package_id=1, db=db)
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].id, 7)
+        self.assertIsInstance(result[0].user, schemas.UserPublic)
+        self.assertEqual(result[0].user.full_name, "Ann Lee")
+        # The mapped relationship still references the real ORM author.
+        self.assertIs(review.user, author)
 
 
 class CommunityAuthorRedactionTests(unittest.TestCase):

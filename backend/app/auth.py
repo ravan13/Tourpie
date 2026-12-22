@@ -197,6 +197,10 @@ def send_email_with_meta(to_email: str, subject: str, body: str) -> dict:
             server.send_message(msg)
     return {"provider": "smtp", "status": "sent"}
 
+# Characters accepted as "special" by the password policy. This list is the single
+# source of truth and must stay in sync with the frontend PasswordRequirements rule.
+SPECIAL_PASSWORD_CHARS = "!@#$%&*_-+?"
+
 def validate_strong_password(password: str) -> None:
     pwd = (password or "").strip()
     if len(pwd) < 8:
@@ -204,8 +208,13 @@ def validate_strong_password(password: str) -> None:
     has_lower = any(c.islower() for c in pwd)
     has_upper = any(c.isupper() for c in pwd)
     has_digit = any(c.isdigit() for c in pwd)
+    has_special = any(c in SPECIAL_PASSWORD_CHARS for c in pwd)
     if not (has_lower and has_upper and has_digit):
         raise ValueError("Password must include upper, lower, and a number")
+    if not has_special:
+        raise ValueError(
+            "Password must include a special character (" + SPECIAL_PASSWORD_CHARS + ")"
+        )
 
 def send_email(to_email: str, subject: str, body: str) -> None:
     send_email_with_meta(to_email, subject, body)

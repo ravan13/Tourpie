@@ -130,9 +130,11 @@ class _Base(unittest.TestCase):
         return pkg
 
     def _review(self, package_id, amount):
-        for _ in range(amount):
+        # Distinct reviewers: the unique index uq_reviews_user_package forbids
+        # two reviews by the same user on the same package.
+        for index in range(amount):
             self.db.add(
-                models.Review(package_id=package_id, user_id=1, rating=5, comment="ok")
+                models.Review(package_id=package_id, user_id=1000 + index, rating=5, comment="ok")
             )
 
     def _finalize(self):

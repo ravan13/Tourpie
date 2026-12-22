@@ -888,6 +888,7 @@ def list_agency_reviews(
         db.query(models.Review)
         .join(models.Package, models.Review.package_id == models.Package.id)
         .filter(models.Package.agency_id == agency_id)
+        .filter(models.Review.is_hidden.is_(False))
         .order_by(models.Review.created_at.desc())
         .all()
     )

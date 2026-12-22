@@ -41,7 +41,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 
 m.get_password_hash = lambda raw: "hashed"
 
-STRONG = "StrongPass1"
+STRONG = "StrongPass1!"
 EMAIL = "admin@example.com"
 
 

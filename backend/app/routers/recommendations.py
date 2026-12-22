@@ -76,6 +76,7 @@ def get_top_rated_packages(limit: int = 5, db: Session = Depends(database.get_db
         .filter(models.Package.status == "active")
         .filter(or_(models.Package.start_date.is_(None), models.Package.start_date <= today))
         .filter(or_(models.Package.end_date.is_(None), models.Package.end_date >= today))
+        .filter(models.Review.is_hidden.is_(False))
         .group_by(models.Package.id)
         .order_by(func.avg(models.Review.rating).desc())
         .limit(limit)

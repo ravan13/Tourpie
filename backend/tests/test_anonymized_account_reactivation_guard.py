@@ -26,7 +26,7 @@ from fastapi import HTTPException  # noqa: E402
 from app import auth, deps, models, schemas  # noqa: E402
 from app.routers import users, moderation  # noqa: E402
 
-GOOD_PASSWORD = "Str0ngPass1"
+GOOD_PASSWORD = "Str0ngPass1!"
 PASSWORD_HASH = auth.get_password_hash(GOOD_PASSWORD)
 
 

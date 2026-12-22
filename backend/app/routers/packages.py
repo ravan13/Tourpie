@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import and_, func, or_, text
+from sqlalchemy.exc import IntegrityError
 from typing import List, Optional
 import datetime
 import json
@@ -766,9 +767,51 @@ def get_package_reviews(package_id: int, db: Session = Depends(database.get_db))
         .order_by(models.Review.created_at.desc())
         .all()
     )
-    for review in reviews:
-        review.user = _public_review_author(review.user)
-    return reviews
+    return [
+        schemas.ReviewWithUser(
+            id=review.id,
+            package_id=review.package_id,
+            rating=review.rating,
+            comment=review.comment,
+            user_id=review.user_id,
+            created_at=review.created_at,
+            user=_public_review_author(review.user),
+        )
+        for review in reviews
+    ]
+
+def _apply_review_update(
+    db: Session,
+    existing: models.Review,
+    user: models.User,
+    body: schemas.ReviewCreate,
+) -> models.Review:
+    """Apply ``body`` to an existing review and persist it.
+
+    Shared by the normal upsert path and the concurrency fallback in
+    :func:`create_review`, so both apply identical moderation rules: a comment
+    that trips the violation detector hides the review and records a
+    ``ModerationLog``. The unique constraint on ``(user_id, package_id)`` means
+    this path only ever updates, never inserts.
+    """
+    existing.rating = body.rating
+    existing.comment = body.comment
+    existing.is_hidden = False
+    violation = _detect_violation(existing.comment or "")
+    if violation:
+        existing.is_hidden = True
+        db.add(
+            models.ModerationLog(
+                entity_type="review",
+                entity_id=existing.id,
+                user_id=user.id,
+                reason=violation,
+                action="hidden",
+            )
+        )
+    db.commit()
+    db.refresh(existing)
+    return existing
 
 @router.post("/{package_id}/reviews", response_model=schemas.ReviewWithUser)
 def create_review(
@@ -783,32 +826,8 @@ def create_review(
     if not package:
         raise HTTPException(status_code=404, detail="Package not found")
 
-    existing = (
-        db.query(models.Review)
-        .filter(models.Review.package_id == package_id)
-        .filter(models.Review.user_id == user.id)
-        .first()
-    )
-    if existing:
-        existing.rating = body.rating
-        existing.comment = body.comment
-        existing.is_hidden = False
-        violation = _detect_violation(existing.comment or "")
-        if violation:
-            existing.is_hidden = True
-            db.add(
-                models.ModerationLog(
-                    entity_type="review",
-                    entity_id=existing.id,
-                    user_id=user.id,
-                    reason=violation,
-                    action="hidden",
-                )
-            )
-        db.commit()
-        db.refresh(existing)
-        return existing
-
+    # Booking eligibility is required for both creating and updating a review.
+    # Updating an existing review must not bypass this validation.
     has_booking = (
         db.query(models.Booking)
         .filter(models.Booking.user_id == user.id)
@@ -820,6 +839,15 @@ def create_review(
     if not has_booking:
         raise HTTPException(status_code=403, detail="Booking required to review")
 
+    existing = (
+        db.query(models.Review)
+        .filter(models.Review.package_id == package_id)
+        .filter(models.Review.user_id == user.id)
+        .first()
+    )
+    if existing:
+        return _apply_review_update(db, existing, user, body)
+
     review = models.Review(
         user_id=user.id,
         package_id=package_id,
@@ -830,7 +858,23 @@ def create_review(
     if violation:
         review.is_hidden = True
     db.add(review)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # A concurrent request inserted the same (user_id, package_id) review
+        # first, so the unique constraint rejected this row. Roll back and
+        # update the row that won the race instead of surfacing the raw
+        # database error (or a 500) to the client.
+        db.rollback()
+        winner = (
+            db.query(models.Review)
+            .filter(models.Review.package_id == package_id)
+            .filter(models.Review.user_id == user.id)
+            .first()
+        )
+        if winner is None:
+            raise HTTPException(status_code=409, detail="Review already exists")
+        return _apply_review_update(db, winner, user, body)
     db.refresh(review)
     if violation:
         db.add(

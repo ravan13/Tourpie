@@ -74,7 +74,9 @@ class ModelIndexMetadataTests(unittest.TestCase):
                           for i in Base.metadata.tables[name].indexes if len(i.expressions) == 1]
                 self.assertCountEqual(actual, expected)
 
-    def test_composite_indexes_match_revision_0003(self):
+    def test_composite_indexes_match_owned_revisions(self):
+        # Revisions 0003 (five community/favorites/agency uniques) and 0008
+        # (uq_reviews_user_package) own every composite index in the model.
         actual = [(t.name, i.name, tuple(i.columns.keys()), i.unique)
                   for t in Base.metadata.tables.values() for i in t.indexes if len(i.expressions) > 1]
         self.assertCountEqual(actual, [
@@ -83,6 +85,7 @@ class ModelIndexMetadataTests(unittest.TestCase):
             ("favorites", "uq_favorites_user_package", ("user_id", "package_id"), True),
             ("agency_availability", "uq_agency_availability_agency_date", ("agency_id", "date"), True),
             ("agency_team_members", "uq_agency_team_members_agency_email", ("agency_id", "email"), True),
+            ("reviews", "uq_reviews_user_package", ("user_id", "package_id"), True),
         ])
 
     def test_named_unique_constraints(self):

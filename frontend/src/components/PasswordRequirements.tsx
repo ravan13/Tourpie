@@ -11,6 +11,8 @@ export default function PasswordRequirements({ value }: { value: string }) {
     { key: "password_req_uppercase", met: /\p{Lu}/u.test(pwd) },
     { key: "password_req_lowercase", met: /\p{Ll}/u.test(pwd) },
     { key: "password_req_number", met: /\p{Nd}/u.test(pwd) },
+    // Must stay in sync with SPECIAL_PASSWORD_CHARS in backend/app/auth.py.
+    { key: "password_req_special", met: /[!@#$%&*_+?-]/.test(pwd) },
   ];
 
   return (

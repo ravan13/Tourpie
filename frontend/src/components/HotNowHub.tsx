@@ -3,14 +3,9 @@
 import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useLanguage } from "@/context/LanguageContext";
-import {
-  demoMarketplaceCompanies,
-  demoMarketplacePackages,
-  demoTopRatedMarketplacePackages,
-  demoTrendingMarketplacePackages,
-} from "@/lib/demoMarketplaceData";
+import { api } from "@/lib/api";
 import {
   buildAgencyMap,
   buildCompanySummaries,
@@ -66,6 +61,32 @@ function SectionTitle({
   );
 }
 
+function StatePanel({
+  message,
+  hint,
+  action,
+}: {
+  message: string;
+  hint?: string;
+  action?: { label: string; onClick: () => void };
+}) {
+  return (
+    <div className="rounded-[2rem] border border-dashed border-gray-200 bg-gray-50 px-6 py-12 text-center">
+      <p className="text-lg font-black text-gray-900">{message}</p>
+      {hint ? <p className="mt-2 text-sm font-bold text-gray-500">{hint}</p> : null}
+      {action ? (
+        <button
+          type="button"
+          onClick={action.onClick}
+          className="mt-5 inline-flex items-center justify-center rounded-2xl bg-blue-600 px-6 py-3 text-sm font-black text-white transition hover:bg-blue-700"
+        >
+          {action.label}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export default function HotNowHub({ mode = "compact" }: HotNowHubProps) {
   const { t, language, formatCurrency } = useLanguage();
   const router = useRouter();
@@ -74,6 +95,13 @@ export default function HotNowHub({ mode = "compact" }: HotNowHubProps) {
   const [hoveredCountry, setHoveredCountry] = useState<string | null>(null);
   const [recentSearch, setRecentSearch] = useState("");
   const [recentSort, setRecentSort] = useState<"newest" | "rating" | "price_asc">("newest");
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
+  const [reloadKey, setReloadKey] = useState(0);
+  const [packages, setPackages] = useState<MarketplacePackage[]>([]);
+  const [agencies, setAgencies] = useState<MarketplaceAgency[]>([]);
+  const [trendingIds, setTrendingIds] = useState<Map<number, number>>(new Map());
+  const [topRatedIds, setTopRatedIds] = useState<Map<number, number>>(new Map());
 
   useEffect(() => {
     const active = mode === "full" || tab === "deals";
@@ -82,37 +110,75 @@ export default function HotNowHub({ mode = "compact" }: HotNowHubProps) {
     return () => window.clearInterval(id);
   }, [mode, tab]);
 
+  useEffect(() => {
+    let cancelled = false;
+
+    const loadHub = async () => {
+      setLoading(true);
+      setLoadError(false);
+
+      const [packagesRes, agenciesRes, trendingRes, topRatedRes] = await Promise.allSettled([
+        api.packages.getAll(0, 500),
+        api.agencies.getAll(0, 300),
+        api.recommendations.getTrending(24),
+        api.recommendations.getTop_rated(24),
+      ]);
+
+      if (cancelled) return;
+
+      if (packagesRes.status === "fulfilled") {
+        setPackages(packagesRes.value);
+      } else {
+        setPackages([]);
+        setLoadError(true);
+      }
+
+      setAgencies(agenciesRes.status === "fulfilled" ? agenciesRes.value : []);
+      setTrendingIds(buildRankingMap(trendingRes.status === "fulfilled" ? trendingRes.value : []));
+      setTopRatedIds(buildRankingMap(topRatedRes.status === "fulfilled" ? topRatedRes.value : []));
+      setLoading(false);
+    };
+
+    void loadHub();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [reloadKey]);
+
+  const retryLoad = () => setReloadKey((key) => key + 1);
+
   const rankings = useMemo(
-    () => ({
-      trendingRanks: buildRankingMap(demoTrendingMarketplacePackages),
-      topRatedRanks: buildRankingMap(demoTopRatedMarketplacePackages),
-    }),
-    []
+    () => ({ trendingRanks: trendingIds, topRatedRanks: topRatedIds }),
+    [topRatedIds, trendingIds]
   );
 
-  const packages = demoMarketplacePackages as MarketplacePackage[];
-  const agencies = demoMarketplaceCompanies as MarketplaceAgency[];
-  const agencyMap = useMemo(() => buildAgencyMap(agencies, packages), [agencies, packages]);
+  const activePackages = useMemo(
+    () => packages.filter((pkg) => !pkg.status || pkg.status === "active"),
+    [packages]
+  );
+
+  const agencyMap = useMemo(() => buildAgencyMap(agencies, activePackages), [agencies, activePackages]);
 
   const companySummaries = useMemo(
-    () => buildCompanySummaries(agencyMap, packages, rankings, language),
-    [agencyMap, language, packages, rankings]
+    () => buildCompanySummaries(agencyMap, activePackages, rankings, language),
+    [activePackages, agencyMap, language, rankings]
   );
 
   const topAgencies = useMemo(() => {
     const list = [...companySummaries];
-    list.sort((a, b) => b.rating - a.rating || b.reviewCount - a.reviewCount || b.packageCount - a.packageCount);
+    list.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0) || (b.reviewCount ?? 0) - (a.reviewCount ?? 0) || b.packageCount - a.packageCount);
     return list.slice(0, 6);
   }, [companySummaries]);
 
   const trendingDestinations = useMemo(() => {
     const grouped = new Map<string, { sample: MarketplacePackage; sumPrice: number; count: number; bookings: number }>();
 
-    for (const pkg of packages) {
+    for (const pkg of activePackages) {
       const key = `${pkg.destination}__${pkg.country || ""}`;
       const current = grouped.get(key) || { sample: pkg, sumPrice: 0, count: 0, bookings: 0 };
-      const reviews = getPackageReviewCount(pkg, rankings);
-      const rating = getPackageRating(pkg, rankings.topRatedRanks);
+      const reviews = getPackageReviewCount(pkg, rankings) ?? 0;
+      const rating = getPackageRating(pkg, rankings.topRatedRanks) ?? 0;
       const bookingScore = Math.round(reviews * 2.2 + rating * 18 + (pkg.id % 11));
       grouped.set(key, {
         sample: current.sample,
@@ -131,10 +197,10 @@ export default function HotNowHub({ mode = "compact" }: HotNowHubProps) {
       }))
       .sort((a, b) => b.bookings - a.bookings || b.packageCount - a.packageCount)
       .slice(0, 6);
-  }, [packages, rankings]);
+  }, [activePackages, rankings]);
 
   const hotDeals = useMemo(() => {
-    return packages
+    return activePackages
       .map((pkg) => {
         const original = typeof pkg.discount_price === "number" ? pkg.discount_price : null;
         if (!original || original <= pkg.price) return null;
@@ -144,7 +210,7 @@ export default function HotNowHub({ mode = "compact" }: HotNowHubProps) {
       .filter(Boolean)
       .sort((a, b) => (b?.percent || 0) - (a?.percent || 0))
       .slice(0, 6) as { pkg: MarketplacePackage; original: number; percent: number }[];
-  }, [packages]);
+  }, [activePackages]);
 
   const weekEndsAt = useMemo(() => {
     const d = new Date();
@@ -157,7 +223,7 @@ export default function HotNowHub({ mode = "compact" }: HotNowHubProps) {
 
   const mapStats = useMemo(() => {
     const grouped = new Map<string, { packageCount: number; minPrice: number; agencies: Set<number>; sample: MarketplacePackage }>();
-    for (const pkg of packages) {
+    for (const pkg of activePackages) {
       const country = (pkg.country || "").trim();
       if (!country) continue;
       const existing = grouped.get(country);
@@ -175,7 +241,7 @@ export default function HotNowHub({ mode = "compact" }: HotNowHubProps) {
       }
     }
     return grouped;
-  }, [packages]);
+  }, [activePackages]);
 
   const pins = useMemo(
     () => [
@@ -210,7 +276,7 @@ export default function HotNowHub({ mode = "compact" }: HotNowHubProps) {
       { id: "weekend", titleKey: "discover_hub_collection_weekend", cover: "https://images.unsplash.com/photo-1449824913935-59a10b8d2000?q=80&w=1400&auto=format&fit=crop" },
     ];
 
-    const scoreFor = (pkg: MarketplacePackage) => getPackageRating(pkg, rankings.topRatedRanks) * 100 + getPackageReviewCount(pkg, rankings);
+    const scoreFor = (pkg: MarketplacePackage) => (getPackageRating(pkg, rankings.topRatedRanks) ?? 0) * 100 + (getPackageReviewCount(pkg, rankings) ?? 0);
     const matches = (id: string, pkg: MarketplacePackage) => {
       const cat = (pkg.category || pkg.package_type || "").trim().toLowerCase();
       const price = Number(pkg.price || 0);
@@ -226,7 +292,7 @@ export default function HotNowHub({ mode = "compact" }: HotNowHubProps) {
     };
 
     return defs.map((d) => {
-      const pkgs = packages.filter((p) => matches(d.id, p));
+      const pkgs = activePackages.filter((p) => matches(d.id, p));
       const best = pkgs.slice().sort((a, b) => scoreFor(b) - scoreFor(a))[0] || null;
       return {
         ...d,
@@ -234,11 +300,11 @@ export default function HotNowHub({ mode = "compact" }: HotNowHubProps) {
         image: best ? getPackagePrimaryImage(best) : d.cover,
       };
     });
-  }, [packages, rankings]);
+  }, [activePackages, rankings]);
 
   const recentPackages = useMemo(() => {
     const q = recentSearch.trim().toLowerCase();
-    const list = packages.filter((pkg) => {
+    const list = activePackages.filter((pkg) => {
       if (!q) return true;
       const hay = [getPackageDisplayTitle(pkg, language), getPackageDisplayDestination(pkg, language), getPackageDisplayCountry(pkg, language), pkg.agency?.name || ""]
         .join(" ")
@@ -248,14 +314,14 @@ export default function HotNowHub({ mode = "compact" }: HotNowHubProps) {
 
     list.sort((a, b) => {
       if (recentSort === "price_asc") return Number(a.price || 0) - Number(b.price || 0);
-      if (recentSort === "rating") return getPackageRating(b, rankings.topRatedRanks) - getPackageRating(a, rankings.topRatedRanks);
+      if (recentSort === "rating") return (getPackageRating(b, rankings.topRatedRanks) ?? 0) - (getPackageRating(a, rankings.topRatedRanks) ?? 0);
       const at = new Date(a.created_at || a.updated_at || 0).getTime() || 0;
       const bt = new Date(b.created_at || b.updated_at || 0).getTime() || 0;
       return bt - at;
     });
 
     return list.slice(0, 8);
-  }, [language, packages, rankings.topRatedRanks, recentSearch, recentSort]);
+  }, [activePackages, language, rankings.topRatedRanks, recentSearch, recentSort]);
 
   const tabs = useMemo(
     () => [
@@ -270,252 +336,350 @@ export default function HotNowHub({ mode = "compact" }: HotNowHubProps) {
 
   const hoveredStats = hoveredCountry ? mapStats.get(hoveredCountry) : null;
 
-  const renderTrending = (title: string, subtitle?: string) => (
-    <div>
-      <SectionTitle title={title} subtitle={subtitle} />
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
-        {trendingDestinations.map((item) => {
-          const dest = getPackageDisplayDestination(item.sample, language);
-          const country = getPackageDisplayCountry(item.sample, language);
-          return (
-            <button
-              key={`${item.sample.destination}-${item.sample.country}`}
-              type="button"
-              onClick={() => router.push(`/marketplace?destination=${encodeURIComponent(item.sample.destination)}`)}
-              className="group text-left bg-white rounded-[1.4rem] md:rounded-[1.6rem] overflow-hidden border border-gray-100 shadow-sm hover:shadow-xl transition-all duration-300 hover:-translate-y-1"
-            >
-              <div className="relative h-44 overflow-hidden">
-                <Image src={getPackagePrimaryImage(item.sample)} alt={dest} fill sizes="(max-width: 768px) 100vw, 33vw" className="object-cover group-hover:scale-110 transition-transform duration-700" />
-                <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-black/10 to-transparent" />
-                <div className="absolute top-4 left-4 rounded-full bg-white/90 backdrop-blur px-3 py-1 text-xs font-black text-gray-900">{country || t("marketplace_global")}</div>
-              </div>
-              <div className="p-6">
-                <div className="text-xl font-black text-gray-900">{dest}</div>
-                <div className="mt-4 grid grid-cols-2 gap-3">
-                  <div className="rounded-2xl bg-gray-50 border border-gray-100 p-4">
-                    <div className="text-[10px] font-black uppercase tracking-widest text-gray-400">{t("discover_hub_avg_price")}</div>
-                    <div className="mt-2 text-sm font-black text-gray-900">{formatCurrency(Math.round(item.avgPrice), "AZN")}</div>
-                  </div>
-                  <div className="rounded-2xl bg-gray-50 border border-gray-100 p-4">
-                    <div className="text-[10px] font-black uppercase tracking-widest text-gray-400">{t("discover_hub_bookings")}</div>
-                    <div className="mt-2 text-sm font-black text-gray-900">{item.bookings}</div>
-                  </div>
-                </div>
-              </div>
-            </button>
-          );
-        })}
-      </div>
-    </div>
-  );
+  const hubStatePanel = (
+    isEmpty: boolean,
+    emptyMessage: string,
+    emptyHint?: string
+  ): ReactNode => {
+    if (loading) {
+      return <StatePanel message={t("common_loading")} />;
+    }
+    if (loadError) {
+      return (
+        <StatePanel
+          message={t("common_backend_offline")}
+          action={{ label: t("common_try_again"), onClick: retryLoad }}
+        />
+      );
+    }
+    if (isEmpty) {
+      return <StatePanel message={emptyMessage} hint={emptyHint} />;
+    }
+    return null;
+  };
 
-  const renderAgencies = (title: string) => (
-    <div>
-      <SectionTitle title={title} />
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
-        {topAgencies.map((c) => (
-          <Link key={c.agency.id} href={`/marketplace/company/${c.agency.id}`} prefetch={false} className="group bg-white rounded-[1.4rem] md:rounded-[1.6rem] border border-gray-100 shadow-sm hover:shadow-xl transition-all duration-300 hover:-translate-y-1 p-6">
-            <div className="flex items-center gap-4">
-              <div className="relative h-14 w-14 rounded-2xl bg-gray-50 border border-gray-100 overflow-hidden flex items-center justify-center">
-                {c.logoUrl ? (
-                  <Image src={c.logoUrl} alt="" fill sizes="56px" className="object-cover" />
-                ) : (
-                  <div className="text-sm font-black text-gray-800">{getAgencyInitials(c.agency.name || "TP")}</div>
-                )}
-              </div>
-              <div className="min-w-0">
-                <div className="flex items-center gap-2">
-                  <div className="truncate text-lg font-black text-gray-900">{getAgencyDisplayName(c.agency, language)}</div>
-                  {c.verified ? <span className="shrink-0 inline-flex items-center rounded-full bg-emerald-50 text-emerald-700 border border-emerald-100 px-2.5 py-1 text-[10px] font-black uppercase tracking-widest">{t("discover_hub_verified")}</span> : null}
-                </div>
-                <div className="mt-2 flex items-center gap-3 text-sm font-black text-gray-700">
-                  <span className="inline-flex items-center gap-1"><span className="text-amber-500">★</span>{c.rating.toFixed(1)}</span>
-                  <span className="text-gray-300">•</span>
-                  <span className="text-gray-500 font-bold">{t("discover_hub_packages")}: {c.packageCount}</span>
-                </div>
-              </div>
-            </div>
-          </Link>
-        ))}
-      </div>
-    </div>
-  );
+  const renderTrending = (title: string, subtitle?: string) => {
+    const state = hubStatePanel(
+      trendingDestinations.length === 0,
+      t("marketplace_empty_packages_title"),
+      t("marketplace_empty_packages_subtitle")
+    );
 
-  const renderDeals = (title: string, subtitle?: string) => (
-    <div>
-      <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-4 mb-8">
+    return (
+      <div>
         <SectionTitle title={title} subtitle={subtitle} />
-        <div className="rounded-2xl bg-gray-50 border border-gray-100 px-4 py-3 self-start">
-          <div className="text-[10px] font-black uppercase tracking-widest text-gray-400">{t("discover_hub_expiring_in")}</div>
-          <div className="mt-1 text-sm font-black text-gray-900 tabular-nums">{formatCountdown(weekEndsAt - nowMs)}</div>
-        </div>
+        {state ?? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            {trendingDestinations.map((item) => {
+              const dest = getPackageDisplayDestination(item.sample, language);
+              const country = getPackageDisplayCountry(item.sample, language);
+              return (
+                <button
+                  key={`${item.sample.destination}-${item.sample.country}`}
+                  type="button"
+                  onClick={() => router.push(`/marketplace?destination=${encodeURIComponent(item.sample.destination)}`)}
+                  className="group text-left bg-white rounded-[1.4rem] md:rounded-[1.6rem] overflow-hidden border border-gray-100 shadow-sm hover:shadow-xl transition-all duration-300 hover:-translate-y-1"
+                >
+                  <div className="relative h-44 overflow-hidden">
+                    <Image src={getPackagePrimaryImage(item.sample)} alt={dest} fill sizes="(max-width: 768px) 100vw, 33vw" className="object-cover group-hover:scale-110 transition-transform duration-700" />
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-black/10 to-transparent" />
+                    <div className="absolute top-4 left-4 rounded-full bg-white/90 backdrop-blur px-3 py-1 text-xs font-black text-gray-900">{country || t("marketplace_global")}</div>
+                  </div>
+                  <div className="p-6">
+                    <div className="text-xl font-black text-gray-900">{dest}</div>
+                    <div className="mt-4 grid grid-cols-2 gap-3">
+                      <div className="rounded-2xl bg-gray-50 border border-gray-100 p-4">
+                        <div className="text-[10px] font-black uppercase tracking-widest text-gray-400">{t("discover_hub_avg_price")}</div>
+                        <div className="mt-2 text-sm font-black text-gray-900">{formatCurrency(Math.round(item.avgPrice), "AZN")}</div>
+                      </div>
+                      <div className="rounded-2xl bg-gray-50 border border-gray-100 p-4">
+                        <div className="text-[10px] font-black uppercase tracking-widest text-gray-400">{t("discover_hub_bookings")}</div>
+                        <div className="mt-2 text-sm font-black text-gray-900">{item.bookings}</div>
+                      </div>
+                    </div>
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
-      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
-        {hotDeals.map(({ pkg, original, percent }) => (
-          <Link key={pkg.id} href={`/details/${pkg.id}`} prefetch={false} className="group bg-white rounded-[1.4rem] md:rounded-[1.6rem] border border-gray-100 shadow-sm hover:shadow-xl transition-all duration-300 hover:-translate-y-1 overflow-hidden">
-            <div className="relative h-44 overflow-hidden">
-              <Image src={getPackagePrimaryImage(pkg)} alt={getPackageDisplayTitle(pkg, language)} fill sizes="(max-width: 768px) 100vw, 33vw" className="object-cover group-hover:scale-110 transition-transform duration-700" />
-              <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-black/10 to-transparent" />
-              <div className="absolute top-4 left-4 rounded-full bg-[#FF6A1A] text-white px-3 py-1 text-xs font-black shadow-lg">-{percent}%</div>
-            </div>
-            <div className="p-6">
-              <div className="text-lg font-black text-gray-900 line-clamp-1">{getPackageDisplayTitle(pkg, language)}</div>
-              <div className="mt-2 text-sm font-bold text-gray-500">{getPackageDisplayDestination(pkg, language)}{getPackageDisplayCountry(pkg, language) ? ` • ${getPackageDisplayCountry(pkg, language)}` : ""}</div>
-              <div className="mt-5 grid grid-cols-2 gap-3">
-                <div className="rounded-2xl bg-gray-50 border border-gray-100 p-4">
-                  <div className="text-[10px] font-black uppercase tracking-widest text-gray-400">{t("discover_hub_original")}</div>
-                  <div className="mt-2 text-sm font-black text-gray-700 line-through">{formatCurrency(original, "AZN")}</div>
-                </div>
-                <div className="rounded-2xl bg-blue-600/10 border border-blue-100 p-4">
-                  <div className="text-[10px] font-black uppercase tracking-widest text-blue-700">{t("discover_hub_now")}</div>
-                  <div className="mt-2 text-sm font-black text-blue-700">{formatCurrency(pkg.price, "AZN")}</div>
-                </div>
-              </div>
-              <div className="mt-6 inline-flex items-center justify-center w-full bg-gray-900 hover:bg-blue-600 text-white font-black py-3 rounded-2xl transition">{t("discover_hub_view_offer")}</div>
-            </div>
-          </Link>
-        ))}
-      </div>
-    </div>
-  );
+    );
+  };
 
-  const renderMap = (title: string, subtitle?: string) => (
-    <div>
-      <SectionTitle title={title} subtitle={subtitle} />
-      <div className="flex flex-col lg:flex-row gap-8">
-        <div className="flex-1">
-          <div className="relative aspect-[16/9] rounded-[1.8rem] bg-gradient-to-br from-slate-900 via-[#022A6B] to-[#0F6AA8] overflow-hidden border border-gray-100 shadow-sm">
-            <div className="absolute inset-0 opacity-35">
-              <svg viewBox="0 0 100 56" className="h-full w-full" aria-hidden="true">
-                <path d="M7 29c7-10 18-15 30-16 9-1 18 0 26 4 9 4 18 6 30 5v30H7V29Z" fill="white" opacity="0.14" />
-                <path d="M4 22c9-8 22-11 36-9 8 1 16 4 24 7 9 3 18 5 32 2" fill="none" stroke="white" strokeOpacity="0.18" strokeWidth="0.7" />
-              </svg>
+  const renderAgencies = (title: string) => {
+    const state = hubStatePanel(
+      topAgencies.length === 0,
+      t("marketplace_empty_companies_title"),
+      t("marketplace_empty_companies_subtitle")
+    );
+
+    return (
+      <div>
+        <SectionTitle title={title} />
+        {state ?? (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+            {topAgencies.map((c) => (
+              <Link key={c.agency.id} href={`/marketplace/company/${c.agency.id}`} prefetch={false} className="group bg-white rounded-[1.4rem] md:rounded-[1.6rem] border border-gray-100 shadow-sm hover:shadow-xl transition-all duration-300 hover:-translate-y-1 p-6">
+                <div className="flex items-center gap-4">
+                  <div className="relative h-14 w-14 rounded-2xl bg-gray-50 border border-gray-100 overflow-hidden flex items-center justify-center">
+                    {c.logoUrl ? (
+                      <Image src={c.logoUrl} alt="" fill sizes="56px" className="object-cover" />
+                    ) : (
+                      <div className="text-sm font-black text-gray-800">{getAgencyInitials(c.agency.name || "TP")}</div>
+                    )}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <div className="truncate text-lg font-black text-gray-900">{getAgencyDisplayName(c.agency, language)}</div>
+                      {c.verified ? <span className="shrink-0 inline-flex items-center rounded-full bg-emerald-50 text-emerald-700 border border-emerald-100 px-2.5 py-1 text-[10px] font-black uppercase tracking-widest">{t("discover_hub_verified")}</span> : null}
+                    </div>
+                    <div className="mt-2 flex items-center gap-3 text-sm font-black text-gray-700">
+                      {c.rating !== null ? (
+                        <span className="inline-flex items-center gap-1"><span className="text-amber-500">★</span>{c.rating.toFixed(1)}</span>
+                      ) : (
+                        <span className="text-gray-500 font-bold">{t("reviews_none_title")}</span>
+                      )}
+                      <span className="text-gray-300">•</span>
+                      <span className="text-gray-500 font-bold">{t("discover_hub_packages")}: {c.packageCount}</span>
+                    </div>
+                  </div>
+                </div>
+              </Link>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderDeals = (title: string, subtitle?: string) => {
+    const state = hubStatePanel(
+      hotDeals.length === 0,
+      t("marketplace_empty_packages_title"),
+      t("marketplace_empty_packages_subtitle")
+    );
+
+    return (
+      <div>
+        <div className="flex flex-col md:flex-row md:items-end md:justify-between gap-4 mb-8">
+          <SectionTitle title={title} subtitle={subtitle} />
+          <div className="rounded-2xl bg-gray-50 border border-gray-100 px-4 py-3 self-start">
+            <div className="text-[10px] font-black uppercase tracking-widest text-gray-400">{t("discover_hub_expiring_in")}</div>
+            <div className="mt-1 text-sm font-black text-gray-900 tabular-nums">{formatCountdown(weekEndsAt - nowMs)}</div>
+          </div>
+        </div>
+        {state ?? (
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-6">
+            {hotDeals.map(({ pkg, original, percent }) => (
+              <Link key={pkg.id} href={`/details/${pkg.id}`} prefetch={false} className="group bg-white rounded-[1.4rem] md:rounded-[1.6rem] border border-gray-100 shadow-sm hover:shadow-xl transition-all duration-300 hover:-translate-y-1 overflow-hidden">
+                <div className="relative h-44 overflow-hidden">
+                  <Image src={getPackagePrimaryImage(pkg)} alt={getPackageDisplayTitle(pkg, language)} fill sizes="(max-width: 768px) 100vw, 33vw" className="object-cover group-hover:scale-110 transition-transform duration-700" />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-black/10 to-transparent" />
+                  <div className="absolute top-4 left-4 rounded-full bg-[#FF6A1A] text-white px-3 py-1 text-xs font-black shadow-lg">-{percent}%</div>
+                </div>
+                <div className="p-6">
+                  <div className="text-lg font-black text-gray-900 line-clamp-1">{getPackageDisplayTitle(pkg, language)}</div>
+                  <div className="mt-2 text-sm font-bold text-gray-500">{getPackageDisplayDestination(pkg, language)}{getPackageDisplayCountry(pkg, language) ? ` • ${getPackageDisplayCountry(pkg, language)}` : ""}</div>
+                  <div className="mt-5 grid grid-cols-2 gap-3">
+                    <div className="rounded-2xl bg-gray-50 border border-gray-100 p-4">
+                      <div className="text-[10px] font-black uppercase tracking-widest text-gray-400">{t("discover_hub_original")}</div>
+                      <div className="mt-2 text-sm font-black text-gray-700 line-through">{formatCurrency(original, "AZN")}</div>
+                    </div>
+                    <div className="rounded-2xl bg-blue-600/10 border border-blue-100 p-4">
+                      <div className="text-[10px] font-black uppercase tracking-widest text-blue-700">{t("discover_hub_now")}</div>
+                      <div className="mt-2 text-sm font-black text-blue-700">{formatCurrency(pkg.price, "AZN")}</div>
+                    </div>
+                  </div>
+                  <div className="mt-6 inline-flex items-center justify-center w-full bg-gray-900 hover:bg-blue-600 text-white font-black py-3 rounded-2xl transition">{t("discover_hub_view_offer")}</div>
+                </div>
+              </Link>
+            ))}
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderMap = (title: string, subtitle?: string) => {
+    const state = hubStatePanel(
+      mapStats.size === 0,
+      t("marketplace_empty_packages_title"),
+      t("marketplace_empty_packages_subtitle")
+    );
+
+    return (
+      <div>
+        <SectionTitle title={title} subtitle={subtitle} />
+        {state ?? (
+          <div className="flex flex-col lg:flex-row gap-8">
+            <div className="flex-1">
+              <div className="relative aspect-[16/9] rounded-[1.8rem] bg-gradient-to-br from-slate-900 via-[#022A6B] to-[#0F6AA8] overflow-hidden border border-gray-100 shadow-sm">
+                <div className="absolute inset-0 opacity-35">
+                  <svg viewBox="0 0 100 56" className="h-full w-full" aria-hidden="true">
+                    <path d="M7 29c7-10 18-15 30-16 9-1 18 0 26 4 9 4 18 6 30 5v30H7V29Z" fill="white" opacity="0.14" />
+                    <path d="M4 22c9-8 22-11 36-9 8 1 16 4 24 7 9 3 18 5 32 2" fill="none" stroke="white" strokeOpacity="0.18" strokeWidth="0.7" />
+                  </svg>
+                </div>
+                {pins.filter((p) => mapStats.has(p.country)).map((p) => (
+                  <button
+                    key={p.country}
+                    type="button"
+                    onMouseEnter={() => setHoveredCountry(p.country)}
+                    onMouseLeave={() => setHoveredCountry(null)}
+                    onClick={() => router.push(`/marketplace?destination=${encodeURIComponent(p.country)}`)}
+                    style={{ left: `${p.x}%`, top: `${p.y}%` }}
+                    className="absolute -translate-x-1/2 -translate-y-1/2"
+                    aria-label={p.country}
+                  >
+                    <span className="relative flex h-4 w-4">
+                      <span className={`absolute inline-flex h-full w-full rounded-full ${hoveredCountry === p.country ? "bg-white/35" : "bg-white/20"} tp-float`} />
+                      <span className={`relative inline-flex h-4 w-4 rounded-full ${hoveredCountry === p.country ? "bg-[#FF6A1A]" : "bg-white"} shadow-lg`} />
+                    </span>
+                  </button>
+                ))}
+                {hoveredCountry && hoveredStats ? (
+                  <div className="absolute left-6 bottom-6 rounded-[1.5rem] bg-white/12 border border-white/18 backdrop-blur-xl px-5 py-4 shadow-[0_20px_50px_rgba(0,0,0,0.25)] max-w-[320px]">
+                    <div className="text-sm font-black text-white">{getPackageDisplayCountry(hoveredStats.sample, language) || hoveredCountry}</div>
+                    <div className="mt-2 grid grid-cols-3 gap-3 text-xs font-black text-white/90">
+                      <div className="rounded-xl bg-white/10 border border-white/10 px-3 py-2">
+                        <div className="text-[10px] uppercase tracking-widest text-white/65">{t("discover_hub_packages")}</div>
+                        <div className="mt-1 tabular-nums">{hoveredStats.packageCount}</div>
+                      </div>
+                      <div className="rounded-xl bg-white/10 border border-white/10 px-3 py-2">
+                        <div className="text-[10px] uppercase tracking-widest text-white/65">{t("discover_hub_starting_from")}</div>
+                        <div className="mt-1 tabular-nums">{formatCurrency(Math.round(hoveredStats.minPrice), "AZN")}</div>
+                      </div>
+                      <div className="rounded-xl bg-white/10 border border-white/10 px-3 py-2">
+                        <div className="text-[10px] uppercase tracking-widest text-white/65">{t("discover_hub_agencies")}</div>
+                        <div className="mt-1 tabular-nums">{hoveredStats.agencies.size}</div>
+                      </div>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
             </div>
-            {pins.filter((p) => mapStats.has(p.country)).map((p) => (
-              <button
-                key={p.country}
-                type="button"
-                onMouseEnter={() => setHoveredCountry(p.country)}
-                onMouseLeave={() => setHoveredCountry(null)}
-                onClick={() => router.push(`/marketplace?destination=${encodeURIComponent(p.country)}`)}
-                style={{ left: `${p.x}%`, top: `${p.y}%` }}
-                className="absolute -translate-x-1/2 -translate-y-1/2"
-                aria-label={p.country}
-              >
-                <span className="relative flex h-4 w-4">
-                  <span className={`absolute inline-flex h-full w-full rounded-full ${hoveredCountry === p.country ? "bg-white/35" : "bg-white/20"} tp-float`} />
-                  <span className={`relative inline-flex h-4 w-4 rounded-full ${hoveredCountry === p.country ? "bg-[#FF6A1A]" : "bg-white"} shadow-lg`} />
-                </span>
+
+            <div className="w-full lg:w-[360px]">
+              <div className="rounded-[1.8rem] bg-gray-50 border border-gray-100 p-6">
+                <div className="text-sm font-black text-gray-900">{t("discover_hub_view_in_marketplace")}</div>
+                <div className="mt-2 text-sm font-bold text-gray-600">
+                  {hoveredCountry && hoveredStats ? `${getPackageDisplayCountry(hoveredStats.sample, language) || hoveredCountry}` : t("marketplace_title")}
+                </div>
+                <button type="button" onClick={() => router.push(hoveredCountry ? `/marketplace?destination=${encodeURIComponent(hoveredCountry)}` : "/marketplace")} className="mt-6 w-full bg-gray-900 hover:bg-blue-600 text-white font-black py-4 rounded-2xl transition shadow-lg hover:shadow-blue-200">
+                  {t("discover_hub_cta")}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderCollections = (title: string) => {
+    const state = hubStatePanel(
+      !collections.some((c) => c.count > 0),
+      t("marketplace_empty_packages_title"),
+      t("marketplace_empty_packages_subtitle")
+    );
+
+    return (
+      <div>
+        <SectionTitle title={title} />
+        {state ?? (
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
+            {collections.map((c) => (
+              <button key={c.id} type="button" onClick={() => router.push(`/marketplace?collection=${encodeURIComponent(c.id)}`)} className="group text-left bg-white rounded-[1.4rem] md:rounded-[1.6rem] overflow-hidden border border-gray-100 shadow-sm hover:shadow-xl transition-all duration-300 hover:-translate-y-1">
+                <div className="relative h-40 overflow-hidden">
+                  <Image src={c.image} alt={t(c.titleKey)} fill sizes="(max-width: 768px) 100vw, 25vw" className="object-cover group-hover:scale-110 transition-transform duration-700" />
+                  <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-black/10 to-transparent" />
+                </div>
+                <div className="p-6">
+                  <div className="text-lg font-black text-gray-900">{t(c.titleKey)}</div>
+                  <div className="mt-2 text-sm font-bold text-gray-500">{t("common_packages_count", { count: c.count })}</div>
+                  <div className="mt-6 inline-flex items-center gap-2 text-blue-600 font-black text-sm">{t("discover_hub_view_in_marketplace")}<span className="group-hover:translate-x-1 transition-transform">→</span></div>
+                </div>
               </button>
             ))}
-            {hoveredCountry && hoveredStats ? (
-              <div className="absolute left-6 bottom-6 rounded-[1.5rem] bg-white/12 border border-white/18 backdrop-blur-xl px-5 py-4 shadow-[0_20px_50px_rgba(0,0,0,0.25)] max-w-[320px]">
-                <div className="text-sm font-black text-white">{getPackageDisplayCountry(hoveredStats.sample, language) || hoveredCountry}</div>
-                <div className="mt-2 grid grid-cols-3 gap-3 text-xs font-black text-white/90">
-                  <div className="rounded-xl bg-white/10 border border-white/10 px-3 py-2">
-                    <div className="text-[10px] uppercase tracking-widest text-white/65">{t("discover_hub_packages")}</div>
-                    <div className="mt-1 tabular-nums">{hoveredStats.packageCount}</div>
-                  </div>
-                  <div className="rounded-xl bg-white/10 border border-white/10 px-3 py-2">
-                    <div className="text-[10px] uppercase tracking-widest text-white/65">{t("discover_hub_starting_from")}</div>
-                    <div className="mt-1 tabular-nums">{formatCurrency(Math.round(hoveredStats.minPrice), "AZN")}</div>
-                  </div>
-                  <div className="rounded-xl bg-white/10 border border-white/10 px-3 py-2">
-                    <div className="text-[10px] uppercase tracking-widest text-white/65">{t("discover_hub_agencies")}</div>
-                    <div className="mt-1 tabular-nums">{hoveredStats.agencies.size}</div>
-                  </div>
-                </div>
-              </div>
-            ) : null}
           </div>
-        </div>
-
-        <div className="w-full lg:w-[360px]">
-          <div className="rounded-[1.8rem] bg-gray-50 border border-gray-100 p-6">
-            <div className="text-sm font-black text-gray-900">{t("discover_hub_view_in_marketplace")}</div>
-            <div className="mt-2 text-sm font-bold text-gray-600">
-              {hoveredCountry && hoveredStats ? `${getPackageDisplayCountry(hoveredStats.sample, language) || hoveredCountry}` : t("marketplace_title")}
-            </div>
-            <button type="button" onClick={() => router.push(hoveredCountry ? `/marketplace?destination=${encodeURIComponent(hoveredCountry)}` : "/marketplace")} className="mt-6 w-full bg-gray-900 hover:bg-blue-600 text-white font-black py-4 rounded-2xl transition shadow-lg hover:shadow-blue-200">
-              {t("discover_hub_cta")}
-            </button>
-          </div>
-        </div>
+        )}
       </div>
-    </div>
-  );
+    );
+  };
 
-  const renderCollections = (title: string) => (
-    <div>
-      <SectionTitle title={title} />
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-6">
-        {collections.map((c) => (
-          <button key={c.id} type="button" onClick={() => router.push(`/marketplace?collection=${encodeURIComponent(c.id)}`)} className="group text-left bg-white rounded-[1.4rem] md:rounded-[1.6rem] overflow-hidden border border-gray-100 shadow-sm hover:shadow-xl transition-all duration-300 hover:-translate-y-1">
-            <div className="relative h-40 overflow-hidden">
-              <Image src={c.image} alt={t(c.titleKey)} fill sizes="(max-width: 768px) 100vw, 25vw" className="object-cover group-hover:scale-110 transition-transform duration-700" />
-              <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-black/10 to-transparent" />
+  const renderRecent = () => {
+    const state = loading
+      ? <StatePanel message={t("common_loading")} />
+      : loadError
+        ? (
+          <StatePanel
+            message={t("common_backend_offline")}
+            action={{ label: t("common_try_again"), onClick: retryLoad }}
+          />
+        )
+        : null;
+
+    return (
+      <div>
+        <SectionTitle title={t("hot_now_recent_title")} />
+        {state ?? (
+          <>
+            <div className="flex flex-col lg:flex-row gap-4 mb-8">
+              <input
+                value={recentSearch}
+                onChange={(e) => setRecentSearch(e.target.value)}
+                placeholder={t("hot_now_recent_search_placeholder")}
+                className="flex-1 bg-white border border-gray-200 rounded-2xl px-5 py-3 font-bold text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+              <select
+                value={recentSort}
+                onChange={(e) => setRecentSort(e.target.value as typeof recentSort)}
+                className="bg-white border border-gray-200 rounded-2xl px-5 py-3 font-black text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                <option value="newest">{t("hot_now_sort_newest")}</option>
+                <option value="rating">{t("hot_now_sort_rating")}</option>
+                <option value="price_asc">{t("hot_now_sort_price_asc")}</option>
+              </select>
             </div>
-            <div className="p-6">
-              <div className="text-lg font-black text-gray-900">{t(c.titleKey)}</div>
-              <div className="mt-2 text-sm font-bold text-gray-500">{t("common_packages_count", { count: c.count })}</div>
-              <div className="mt-6 inline-flex items-center gap-2 text-blue-600 font-black text-sm">{t("discover_hub_view_in_marketplace")}<span className="group-hover:translate-x-1 transition-transform">→</span></div>
-            </div>
-          </button>
-        ))}
-      </div>
-    </div>
-  );
 
-  const renderRecent = () => (
-    <div>
-      <SectionTitle title={t("hot_now_recent_title")} />
-      <div className="flex flex-col lg:flex-row gap-4 mb-8">
-        <input
-          value={recentSearch}
-          onChange={(e) => setRecentSearch(e.target.value)}
-          placeholder={t("hot_now_recent_search_placeholder")}
-          className="flex-1 bg-white border border-gray-200 rounded-2xl px-5 py-3 font-bold text-gray-900 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
-        />
-        <select
-          value={recentSort}
-          onChange={(e) => setRecentSort(e.target.value as typeof recentSort)}
-          className="bg-white border border-gray-200 rounded-2xl px-5 py-3 font-black text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
-        >
-          <option value="newest">{t("hot_now_sort_newest")}</option>
-          <option value="rating">{t("hot_now_sort_rating")}</option>
-          <option value="price_asc">{t("hot_now_sort_price_asc")}</option>
-        </select>
-      </div>
-
-      {recentPackages.length === 0 ? (
-        <div className="rounded-[2rem] border border-dashed border-gray-200 bg-gray-50 px-6 py-12 text-center text-gray-500 font-bold">
-          {t("hot_now_recent_empty")}
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
-          {recentPackages.map((pkg) => (
-            <Link key={pkg.id} href={`/details/${pkg.id}`} prefetch={false} className="group bg-white rounded-[1.4rem] md:rounded-[1.6rem] overflow-hidden border border-gray-100 shadow-sm hover:shadow-xl transition-all duration-300 hover:-translate-y-1">
-              <div className="relative h-44 overflow-hidden">
-                <Image src={getPackagePrimaryImage(pkg)} alt={getPackageDisplayTitle(pkg, language)} fill sizes="(max-width: 768px) 100vw, 25vw" className="object-cover group-hover:scale-110 transition-transform duration-700" />
-                <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-black/10 to-transparent" />
+            {recentPackages.length === 0 ? (
+              <div className="rounded-[2rem] border border-dashed border-gray-200 bg-gray-50 px-6 py-12 text-center text-gray-500 font-bold">
+                {t("hot_now_recent_empty")}
               </div>
-              <div className="p-5">
-                <div className="text-lg font-black text-gray-900 line-clamp-1">{getPackageDisplayTitle(pkg, language)}</div>
-                <div className="mt-2 text-sm font-bold text-gray-500 line-clamp-1">{pkg.agency?.name || t("booking_partner")}</div>
-                <div className="mt-4 flex items-center justify-between text-sm font-black">
-                  <span className="inline-flex items-center gap-1 text-amber-500">★ <span className="text-gray-900">{getPackageRating(pkg, rankings.topRatedRanks).toFixed(1)}</span></span>
-                  <span className="text-blue-700">{formatCurrency(pkg.price, "AZN")}</span>
-                </div>
-                <div className="mt-4 text-xs font-bold text-gray-400">
-                  {t("hot_now_recent_published")}: {new Date(pkg.created_at || pkg.updated_at || Date.now()).toLocaleDateString()}
-                </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
+                {recentPackages.map((pkg) => (
+                  <Link key={pkg.id} href={`/details/${pkg.id}`} prefetch={false} className="group bg-white rounded-[1.4rem] md:rounded-[1.6rem] overflow-hidden border border-gray-100 shadow-sm hover:shadow-xl transition-all duration-300 hover:-translate-y-1">
+                    <div className="relative h-44 overflow-hidden">
+                      <Image src={getPackagePrimaryImage(pkg)} alt={getPackageDisplayTitle(pkg, language)} fill sizes="(max-width: 768px) 100vw, 25vw" className="object-cover group-hover:scale-110 transition-transform duration-700" />
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/60 via-black/10 to-transparent" />
+                    </div>
+                    <div className="p-5">
+                      <div className="text-lg font-black text-gray-900 line-clamp-1">{getPackageDisplayTitle(pkg, language)}</div>
+                      <div className="mt-2 text-sm font-bold text-gray-500 line-clamp-1">{pkg.agency?.name || t("booking_partner")}</div>
+                      <div className="mt-4 flex items-center justify-between text-sm font-black">
+                        {getPackageRating(pkg, rankings.topRatedRanks) !== null ? (
+                          <span className="inline-flex items-center gap-1 text-amber-500">★ <span className="text-gray-900">{getPackageRating(pkg, rankings.topRatedRanks)!.toFixed(1)}</span></span>
+                        ) : (
+                          <span className="text-gray-500 font-bold">{t("reviews_none_title")}</span>
+                        )}
+                        <span className="text-blue-700">{formatCurrency(pkg.price, "AZN")}</span>
+                      </div>
+                      <div className="mt-4 text-xs font-bold text-gray-400">
+                        {t("hot_now_recent_published")}: {new Date(pkg.created_at || pkg.updated_at || Date.now()).toLocaleDateString()}
+                      </div>
+                    </div>
+                  </Link>
+                ))}
               </div>
-            </Link>
-          ))}
-        </div>
-      )}
-    </div>
-  );
+            )}
+          </>
+        )}
+      </div>
+    );
+  };
+
 
   if (mode === "full") {
     return (

@@ -305,7 +305,8 @@ def create_default_admin():
             if _is_prod:
                 raise RuntimeError(
                     "DEFAULT_ADMIN_PASSWORD must be a strong password in production "
-                    "(at least 8 characters including upper case, lower case and a number)."
+                    "(at least 8 characters including upper case, lower case, a digit "
+                    "and a special character)."
                 ) from exc
             logger.warning("Default admin password is too weak (%s); skipping default admin creation.", exc)
             return

@@ -28,7 +28,7 @@ from app import auth, models  # noqa: E402
 from app.database import Base  # noqa: E402
 from app.routers import agencies  # noqa: E402
 
-PASSWORD = "StrongPass1"
+PASSWORD = "StrongPass1!"
 
 
 class AgencyStatusWorkflowBase(unittest.TestCase):

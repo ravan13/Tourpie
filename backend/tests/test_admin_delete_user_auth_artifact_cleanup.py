@@ -386,13 +386,13 @@ class NormalFlowsStillWorkTests(unittest.TestCase):
         user.password_reset_expires_at = _now() + timedelta(minutes=15)
         db = FirstLookupDb(user)
         payload = schemas.ResetPasswordRequest(
-            email=user.email, code=code, new_password="BrandNewPass9"
+            email=user.email, code=code, new_password="BrandNewPass9!"
         )
 
         result = users.reset_password(request=FakeRequest(), payload=payload, db=db)
 
         self.assertEqual(result, {"message": "ok"})
-        self.assertTrue(auth.verify_password("BrandNewPass9", user.hashed_password))
+        self.assertTrue(auth.verify_password("BrandNewPass9!", user.hashed_password))
         self.assertIsNone(user.password_reset_token_hash)
 
 

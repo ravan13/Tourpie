@@ -33,12 +33,6 @@ import {
   getPackageReviewCount,
   matchesDateAvailability,
 } from "@/lib/marketplace";
-import {
-  demoMarketplaceCompanyMap,
-  demoMarketplacePackages,
-  demoTopRatedMarketplacePackages,
-  demoTrendingMarketplacePackages,
-} from "@/lib/demoMarketplaceData";
 
 type CompanySort = "popular" | "rating" | "price_asc" | "price_desc" | "newest" | "alpha_asc" | "alpha_desc";
 
@@ -56,6 +50,7 @@ export default function CompanyMarketplacePage() {
 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [reloadKey, setReloadKey] = useState(0);
   const [agency, setAgency] = useState<MarketplaceAgency | null>(null);
   const [packages, setPackages] = useState<MarketplacePackage[]>([]);
   const [favorites, setFavorites] = useState<Set<number>>(() => {
@@ -95,43 +90,30 @@ export default function CompanyMarketplacePage() {
 
         const liveAgency = agencyRes.status === "fulfilled" ? agencyRes.value : null;
         const livePackages = packagesRes.status === "fulfilled" ? packagesRes.value : [];
-        const activePackages = [...demoMarketplacePackages, ...livePackages].filter(
+        const activePackages = livePackages.filter(
           (pkg) => (!pkg.status || pkg.status === "active") && pkg.agency_id === agencyId
         );
-        const seedAgency = demoMarketplaceCompanyMap.get(agencyId) || null;
-        const agencyMap = buildAgencyMap(
-          [seedAgency, liveAgency].filter(Boolean) as MarketplaceAgency[],
-          activePackages
-        );
-        const resolvedAgency = liveAgency || seedAgency || agencyMap.get(agencyId) || null;
+        const agencyMap = buildAgencyMap(liveAgency ? [liveAgency] : [], activePackages);
+        const resolvedAgency = liveAgency || agencyMap.get(agencyId) || null;
 
         setAgency(resolvedAgency);
         setPackages(activePackages);
-        setTrendingIds(
-          buildRankingMap([
-            ...demoTrendingMarketplacePackages,
-            ...(trendingRes.status === "fulfilled" ? trendingRes.value : []),
-          ])
-        );
-        setTopRatedIds(
-          buildRankingMap([
-            ...demoTopRatedMarketplacePackages,
-            ...(topRatedRes.status === "fulfilled" ? topRatedRes.value : []),
-          ])
-        );
+        setTrendingIds(buildRankingMap(trendingRes.status === "fulfilled" ? trendingRes.value : []));
+        setTopRatedIds(buildRankingMap(topRatedRes.status === "fulfilled" ? topRatedRes.value : []));
 
         if (!resolvedAgency && activePackages.length === 0) {
-          setError(t("marketplace_error_company_not_found"));
+          const loadFailed = agencyRes.status === "rejected" || packagesRes.status === "rejected";
+          setError(loadFailed ? t("marketplace_error_load_company") : t("marketplace_error_company_not_found"));
         }
-      } catch (err) {
-        setError(err instanceof Error ? err.message : t("marketplace_error_load_company"));
+      } catch {
+        setError(t("marketplace_error_load_company"));
       } finally {
         setLoading(false);
       }
     };
 
     void loadPage();
-  }, [agencyId, t]);
+  }, [agencyId, reloadKey, t]);
 
   useEffect(() => {
     const token = getStoredToken();
@@ -173,8 +155,8 @@ export default function CompanyMarketplacePage() {
       if (sort === "price_desc") return getPackagePriceAmount(b) - getPackagePriceAmount(a);
       if (sort === "rating") {
         return (
-          getPackageRating(b, rankingMaps.topRatedRanks) - getPackageRating(a, rankingMaps.topRatedRanks) ||
-          getPackageReviewCount(b, rankingMaps) - getPackageReviewCount(a, rankingMaps)
+          (getPackageRating(b, rankingMaps.topRatedRanks) ?? 0) - (getPackageRating(a, rankingMaps.topRatedRanks) ?? 0) ||
+          (getPackageReviewCount(b, rankingMaps) ?? 0) - (getPackageReviewCount(a, rankingMaps) ?? 0)
         );
       }
       if (sort === "newest") {
@@ -188,14 +170,27 @@ export default function CompanyMarketplacePage() {
     return list;
   }, [availableDate, getPackagePriceAmount, language, packages, rankingMaps, search, sort]);
 
-  const companyRating =
+  const companyRating: number | null =
     packages.length === 0
-      ? 0
-      : agency?.marketplace_rating ||
-        Number((packages.reduce((sum, pkg) => sum + getPackageRating(pkg, rankingMaps.topRatedRanks), 0) / packages.length).toFixed(1));
+      ? null
+      : agency?.marketplace_rating ??
+        (() => {
+          const rated = packages
+            .map((pkg) => getPackageRating(pkg, rankingMaps.topRatedRanks))
+            .filter((value): value is number => value !== null);
+          if (rated.length === 0) return null;
+          return Number((rated.reduce((sum, value) => sum + value, 0) / rated.length).toFixed(1));
+        })();
 
-  const companyReviews =
-    agency?.marketplace_review_count || packages.reduce((sum, pkg) => sum + getPackageReviewCount(pkg, rankingMaps), 0);
+  const companyReviews: number | null =
+    agency?.marketplace_review_count ??
+    (() => {
+      const counts = packages
+        .map((pkg) => getPackageReviewCount(pkg, rankingMaps))
+        .filter((value): value is number => value !== null);
+      if (counts.length === 0) return null;
+      return counts.reduce((sum, value) => sum + value, 0);
+    })();
 
   const toggleFavorite = async (pkgId: number) => {
     const token = getStoredToken();
@@ -257,6 +252,13 @@ export default function CompanyMarketplacePage() {
         ) : error ? (
           <div className="rounded-[2rem] bg-white px-6 py-20 text-center shadow-sm ring-1 ring-slate-200/70">
             <p className="text-lg font-black text-slate-900">{error}</p>
+            <button
+              type="button"
+              onClick={() => setReloadKey((key) => key + 1)}
+              className="mt-5 inline-flex items-center justify-center rounded-2xl bg-[#022A6B] px-6 py-3 text-sm font-black text-white transition hover:bg-[#0B4BB8]"
+            >
+              {t("common_try_again")}
+            </button>
           </div>
         ) : (
           <>
@@ -303,11 +305,11 @@ export default function CompanyMarketplacePage() {
                     </div>
                     <div className="rounded-[1.35rem] bg-slate-50 px-5 py-4">
                       <p className="text-xs font-black uppercase tracking-[0.18em] text-slate-400">{t("marketplace_company_label_rating")}</p>
-                      <p className="mt-2 text-2xl font-black text-slate-950">{companyRating}</p>
+                      <p className="mt-2 text-2xl font-black text-slate-950">{companyRating ?? t("reviews_none_title")}</p>
                     </div>
                     <div className="rounded-[1.35rem] bg-slate-50 px-5 py-4">
                       <p className="text-xs font-black uppercase tracking-[0.18em] text-slate-400">{t("marketplace_company_label_reviews")}</p>
-                      <p className="mt-2 text-2xl font-black text-slate-950">{companyReviews}</p>
+                      <p className="mt-2 text-2xl font-black text-slate-950">{companyReviews ?? t("reviews_none_title")}</p>
                     </div>
                     <div className="rounded-[1.35rem] bg-slate-50 px-5 py-4">
                       <p className="text-xs font-black uppercase tracking-[0.18em] text-slate-400">{t("marketplace_company_label_years")}</p>
@@ -519,9 +521,15 @@ export default function CompanyMarketplacePage() {
                           </div>
 
                           <div className="flex items-center gap-2 text-sm font-semibold text-slate-500">
-                            <span className="font-black text-amber-500">★</span>
-                            <span className="font-black text-slate-900">{rating}</span>
-                            <span>{t("details_reviews", { count: reviewCount })}</span>
+                            {rating !== null ? (
+                              <>
+                                <span className="font-black text-amber-500">★</span>
+                                <span className="font-black text-slate-900">{rating}</span>
+                                <span>{t("details_reviews", { count: reviewCount ?? 0 })}</span>
+                              </>
+                            ) : (
+                              <span>{t("reviews_none_title")}</span>
+                            )}
                           </div>
 
                           <p className="line-clamp-2 min-h-12 text-sm leading-6 text-slate-600">

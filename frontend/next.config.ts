@@ -46,14 +46,17 @@ const nextConfig: NextConfig = {
 export default nextConfig;*/
 
 import type { NextConfig } from "next";
-import path from "path";
 
 const nextConfig: NextConfig = {
   eslint: {
     ignoreDuringBuilds: true,
   },
 
-  outputFileTracingRoot: path.join(__dirname, ".."),
+  // The app is self-contained in ``frontend/`` (its own package.json and
+  // node_modules). Pin the tracing root to this directory so output file
+  // tracing never walks the repository root, which also holds ``backend/.venv``
+  // and would otherwise make ``next build`` stall while scanning unrelated trees.
+  outputFileTracingRoot: __dirname,
 
   images: {
     unoptimized: true,

@@ -16,7 +16,8 @@ SINGLE_COLUMNS = {
     "agencies": "name* phone_number",
     "agency_applications": "",
     "packages": "title price status destination country city region package_type hotel_rating "
-                "transportation_type start_date end_date archived_at category agency_id created_at",
+                "transportation_type start_date end_date archived_at category agency_id destination_id created_at",
+    "package_availability": "package_id date",
     "package_status_logs": "package_id changed_by_user_id created_at",
     "community_posts": "user_id tag status",
     "community_comments": "post_id user_id status",
@@ -48,6 +49,9 @@ SINGLE_COLUMNS = {
     "trip_offer_messages": "trip_request_id trip_offer_id user_id agency_id sender_user_id created_at",
     "trip_offer_notifications": "recipient_user_id trip_request_id trip_offer_id type created_at",
     "offer_comparisons": "trip_request_id budget_status created_at",
+    "destinations": "slug* destination_type parent_id status popularity",
+    "destination_translations": "locale",
+    "destination_aliases": "destination_id alias*",
 }
 
 
@@ -55,7 +59,7 @@ class ModelIndexMetadataTests(unittest.TestCase):
     def test_primary_keys_without_secondary_id_indexes(self):
         tables = Base.metadata.tables
         self.assertEqual(set(tables), set(SINGLE_COLUMNS))
-        self.assertEqual(len(tables), 35)
+        self.assertEqual(len(tables), 39)
         for name, table in tables.items():
             with self.subTest(table=name):
                 self.assertEqual(tuple(table.primary_key.columns.keys()), ("id",))
@@ -75,8 +79,10 @@ class ModelIndexMetadataTests(unittest.TestCase):
                 self.assertCountEqual(actual, expected)
 
     def test_composite_indexes_match_owned_revisions(self):
-        # Revisions 0003 (five community/favorites/agency uniques) and 0008
-        # (uq_reviews_user_package) own every composite index in the model.
+        # Revisions 0003 (five community/favorites/agency uniques), 0008
+        # (uq_reviews_user_package), 0009 (uq_package_availability_package_date)
+        # and 0010 (the destination parent/slug and translation locale uniques)
+        # own every composite index in the model.
         actual = [(t.name, i.name, tuple(i.columns.keys()), i.unique)
                   for t in Base.metadata.tables.values() for i in t.indexes if len(i.expressions) > 1]
         self.assertCountEqual(actual, [
@@ -86,6 +92,9 @@ class ModelIndexMetadataTests(unittest.TestCase):
             ("agency_availability", "uq_agency_availability_agency_date", ("agency_id", "date"), True),
             ("agency_team_members", "uq_agency_team_members_agency_email", ("agency_id", "email"), True),
             ("reviews", "uq_reviews_user_package", ("user_id", "package_id"), True),
+            ("package_availability", "uq_package_availability_package_date", ("package_id", "date"), True),
+            ("destinations", "uq_destinations_parent_slug", ("parent_id", "slug"), True),
+            ("destination_translations", "uq_destination_translations_destination_locale", ("destination_id", "locale"), True),
         ])
 
     def test_named_unique_constraints(self):

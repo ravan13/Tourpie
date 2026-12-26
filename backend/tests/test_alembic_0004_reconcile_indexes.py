@@ -160,8 +160,30 @@ class ManifestTests(unittest.TestCase):
             "ix_reviews_user_id",
             "ix_reviews_package_id",
         ]
+        # Revision 0009 owns the two single-column lookup indexes on the new
+        # ``package_availability`` table; like 0006 they are deliberately absent
+        # from the frozen 0004 manifest.
+        owned_by_0009 = [
+            "ix_package_availability_package_id",
+            "ix_package_availability_date",
+        ]
+        # Revision 0010 owns the single-column indexes on the destination catalog
+        # tables plus the packages.destination_id lookup index; like 0006/0009
+        # they are deliberately absent from the frozen 0004 manifest.
+        owned_by_0010 = [
+            "ix_packages_destination_id",
+            "ix_destinations_slug",
+            "ix_destinations_destination_type",
+            "ix_destinations_parent_id",
+            "ix_destinations_status",
+            "ix_destinations_popularity",
+            "ix_destination_translations_locale",
+            "ix_destination_aliases_alias",
+            "ix_destination_aliases_destination_id",
+        ]
         self.assertCountEqual(
-            single_column, [n for _t, n, _c, _u in mig.MANIFEST] + owned_by_0006
+            single_column,
+            [n for _t, n, _c, _u in mig.MANIFEST] + owned_by_0006 + owned_by_0009 + owned_by_0010,
         )
 
     def test_owned_by_0003_matches_model_metadata(self):

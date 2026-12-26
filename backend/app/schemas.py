@@ -1,7 +1,7 @@
 from pydantic import BaseModel, EmailStr, field_validator
 from typing import Dict, List, Optional, Literal
 from datetime import datetime, date
-from .models import UserRole, AgencyApplicationStatus, NotificationType, MessageSenderRole, AgencyStatus, AgencySubscriptionStatus
+from .models import UserRole, AgencyApplicationStatus, NotificationType, MessageSenderRole, AgencyStatus, AgencySubscriptionStatus, DestinationType, DestinationStatus, DestinationLocale
 import json
 
 # User Schemas
@@ -435,7 +435,7 @@ class MessageCreateRequest(BaseModel):
 # Package Schemas
 CurrencyCode = Literal["AZN", "USD", "EUR", "RUB", "TRY"]
 PricingMode = Literal["auto", "manual"]
-PackageStatus = Literal["draft", "active", "expired", "archived"]
+PackageStatus = Literal["draft", "pending", "active", "rejected", "archived", "expired"]
 
 
 def _coerce_string_list(value) -> List[str]:
@@ -472,6 +472,8 @@ class PackageBase(BaseModel):
     image_url: Optional[str] = None
     images: Optional[List[str]] = None
     highlights: Optional[List[str]] = None
+    included_services: Optional[List[str]] = None
+    excluded_services: Optional[List[str]] = None
     category: Optional[str] = None
     status: Optional[PackageStatus] = "active"
     start_date: Optional[date] = None
@@ -481,6 +483,11 @@ class PackageBase(BaseModel):
     @field_validator("highlights", mode="before")
     @classmethod
     def _parse_highlights(cls, v):
+        return _coerce_string_list(v)
+
+    @field_validator("included_services", "excluded_services", mode="before")
+    @classmethod
+    def _parse_services(cls, v):
         return _coerce_string_list(v)
 
 class PackageCreate(PackageBase):
@@ -520,10 +527,71 @@ class PackageStatusUpdateRequest(BaseModel):
     status: PackageStatus
     reason: Optional[str] = None
 
+#: Upper bound for a moderation rejection reason (mirrors the review comment cap).
+PACKAGE_REJECTION_REASON_MAX_LENGTH = 1000
+
+class PackageRejectRequest(BaseModel):
+    """Admin moderation payload; a rejection must always carry a reason."""
+
+    reason: str
+
+    @field_validator("reason")
+    @classmethod
+    def _require_reason(cls, v):
+        cleaned = (v or "").strip()
+        if not cleaned:
+            raise ValueError("A rejection reason is required")
+        if len(cleaned) > PACKAGE_REJECTION_REASON_MAX_LENGTH:
+            raise ValueError("Rejection reason is too long")
+        return cleaned
+
 class PackageDuplicateRequest(BaseModel):
     start_date: Optional[date] = None
     end_date: Optional[date] = None
     status: Optional[PackageStatus] = "draft"
+
+#: Upper bound for a single package-availability ``capacity_override``. A value
+#: above this is treated as invalid rather than stored, so a mis-typed override
+#: cannot persist as an unbounded seat count.
+PACKAGE_AVAILABILITY_MAX_CAPACITY = 1_000_000
+
+class PackageAvailabilityUpsertRequest(BaseModel):
+    """Per-date availability write for a single package.
+
+    ``date`` is an ISO-8601 calendar date, ``is_blocked`` toggles the day and
+    ``capacity_override`` replaces the package's baseline capacity for that day.
+    """
+
+    date: str
+    is_blocked: Optional[bool] = None
+    capacity_override: Optional[int] = None
+
+class PackageAvailability(BaseModel):
+    """Per-date operational availability for one package (mirrors agency scope)."""
+
+    id: int
+    package_id: int
+    date: date
+    is_blocked: bool
+    capacity_override: Optional[int] = None
+    created_at: datetime
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
+class PackageModerationInfo(BaseModel):
+    """Agency/admin view of a package's latest moderation outcome.
+
+    Only the latest ``rejected`` entry from ``package_status_logs`` is surfaced.
+    This is intentionally *not* part of the public ``Package`` schema, so a
+    rejection reason can never leak through list/search/detail responses.
+    """
+
+    package_id: int
+    status: Optional[PackageStatus] = None
+    rejection_reason: Optional[str] = None
+    rejected_at: Optional[datetime] = None
 
 # Booking Schemas
 class BookingBase(BaseModel):
@@ -1351,6 +1419,123 @@ class OfferComparison(BaseModel):
     delta_from_ideal: Optional[float] = None
     delta_from_max: Optional[float] = None
     created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+# --- Destination schemas (Sprint 4) -----------------------------------------
+
+def _coerce_optional_string_list(value) -> Optional[List[str]]:
+    """Coerce a JSON-encoded string list, preserving ``None`` (unlike
+    ``_coerce_string_list`` which maps ``None`` to an empty list)."""
+    if value is None:
+        return None
+    return _coerce_string_list(value)
+
+def _coerce_facts(value) -> Optional[List[Dict[str, str]]]:
+    """Parse the destination ``facts`` field: a JSON list of ``{label, value}``."""
+    if value is None:
+        return None
+    if isinstance(value, list):
+        return [f for f in value if isinstance(f, dict)]
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except Exception:
+            return None
+        if isinstance(parsed, list):
+            return [f for f in parsed if isinstance(f, dict)]
+        return None
+    return None
+
+class DestinationTranslation(BaseModel):
+    """Per-locale editorial content for a destination."""
+
+    id: int
+    destination_id: int
+    locale: DestinationLocale
+    name: str
+    tagline: Optional[str] = None
+    description: Optional[str] = None
+    best_season_text: Optional[str] = None
+    visa_info: Optional[str] = None
+    weather: Optional[str] = None
+    highlights: Optional[List[str]] = None
+    tips: Optional[List[str]] = None
+    facts: Optional[List[Dict[str, str]]] = None
+    meta_title: Optional[str] = None
+    meta_description: Optional[str] = None
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+
+    @field_validator("highlights", "tips", mode="before")
+    @classmethod
+    def _parse_list_fields(cls, v):
+        return _coerce_optional_string_list(v)
+
+    @field_validator("facts", mode="before")
+    @classmethod
+    def _parse_facts(cls, v):
+        return _coerce_facts(v)
+
+    class Config:
+        from_attributes = True
+
+class DestinationAlias(BaseModel):
+    """A curated, normalized lookup alias for a destination."""
+
+    id: int
+    destination_id: int
+    alias: str
+    locale: Optional[DestinationLocale] = None
+    created_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+class DestinationBase(BaseModel):
+    slug: str
+    destination_type: DestinationType = DestinationType.COUNTRY
+    parent_id: Optional[int] = None
+    status: DestinationStatus = DestinationStatus.DRAFT
+    country_code: Optional[str] = None
+    hero_image_url: Optional[str] = None
+    hero_prompt: Optional[str] = None
+    avg_price: Optional[float] = None
+    currency: Optional[str] = "USD"
+    popularity: int = 0
+    rating: Optional[float] = None
+    reviews_count: int = 0
+    is_featured: bool = False
+    sort_order: int = 0
+
+class DestinationCreate(DestinationBase):
+    pass
+
+class DestinationUpdate(BaseModel):
+    """Partial update: every field is optional and omitted fields are untouched."""
+
+    slug: Optional[str] = None
+    destination_type: Optional[DestinationType] = None
+    parent_id: Optional[int] = None
+    status: Optional[DestinationStatus] = None
+    country_code: Optional[str] = None
+    hero_image_url: Optional[str] = None
+    hero_prompt: Optional[str] = None
+    avg_price: Optional[float] = None
+    currency: Optional[str] = None
+    popularity: Optional[int] = None
+    rating: Optional[float] = None
+    reviews_count: Optional[int] = None
+    is_featured: Optional[bool] = None
+    sort_order: Optional[int] = None
+
+class DestinationResponse(DestinationBase):
+    id: int
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+    translations: Optional[List[DestinationTranslation]] = None
+    aliases: Optional[List[DestinationAlias]] = None
 
     class Config:
         from_attributes = True

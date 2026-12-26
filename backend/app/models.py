@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, Float, ForeignKey, Date, DateTime, Text, Enum, Boolean, Index, UniqueConstraint, Numeric
+from sqlalchemy import Column, Integer, String, Float, ForeignKey, Date, DateTime, Text, Enum, Boolean, Index, UniqueConstraint, Numeric, text
 from sqlalchemy.orm import relationship
 from .database import Base
 import datetime
@@ -218,14 +218,52 @@ class Package(Base):
     image_url = Column(String)
     images = Column(Text)
     highlights = Column(Text)
+    included_services = Column(Text, nullable=True)
+    excluded_services = Column(Text, nullable=True)
     category = Column(String, index=True)
     agency_id = Column(Integer, ForeignKey("agencies.id"), index=True)
+    # Optional link to the canonical destination catalog (Sprint 4). Nullable and
+    # never back-filled here: the legacy ``destination``/``country``/``city``/
+    # ``region`` text columns above stay authoritative, so search and existing
+    # rows are unaffected until a deliberate, separate back-fill runs.
+    destination_id = Column(Integer, ForeignKey("destinations.id", ondelete="SET NULL"), nullable=True, index=True)
     created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc), index=True, nullable=False)
     updated_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc), nullable=False)
 
     agency = relationship("Agency", back_populates="packages")
     bookings = relationship("Booking", back_populates="package")
     reviews = relationship("Review", back_populates="package")
+    availability_entries = relationship(
+        "PackageAvailability", back_populates="package", cascade="all, delete-orphan"
+    )
+
+class PackageAvailability(Base):
+    """Per-date operational availability for a single package.
+
+    Mirrors ``AgencyAvailability`` (``is_blocked`` / ``capacity_override``) but is
+    scoped to one package instead of a whole agency, so a package can block
+    individual dates or override its baseline ``Package.capacity`` on them. The
+    unique ``(package_id, date)`` index keeps at most one entry per package/day.
+    """
+
+    __tablename__ = "package_availability"
+    __table_args__ = (
+        Index("uq_package_availability_package_date", "package_id", "date", unique=True),
+    )
+
+    id = Column(Integer, primary_key=True)
+    package_id = Column(Integer, ForeignKey("packages.id"), index=True, nullable=False)
+    date = Column(Date, index=True, nullable=False)
+    is_blocked = Column(Boolean, default=False)
+    capacity_override = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc))
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc),
+        onupdate=lambda: datetime.datetime.now(datetime.timezone.utc),
+    )
+
+    package = relationship("Package", back_populates="availability_entries")
 
 class PackageStatusLog(Base):
     __tablename__ = "package_status_logs"
@@ -933,3 +971,156 @@ class OfferComparison(Base):
 
     trip_request = relationship("TripRequest")
     trip_offer = relationship("TripOffer")
+
+
+# --- Destination catalog (Sprint 4) -----------------------------------------
+#
+# A single self-referential ``destinations`` table models Country / Region /
+# City: ``destination_type`` says which, and ``parent_id`` links a region or
+# city to its country. Slugs are stable URL identifiers.
+#
+# Slug uniqueness is intentionally split in two because a plain unique index
+# over ``(parent_id, slug)`` does NOT constrain root rows: both SQLite and
+# PostgreSQL treat NULLs as distinct, so multiple countries with ``parent_id``
+# NULL and the same slug would slip through. We therefore combine:
+#   * ``uq_destinations_parent_slug`` - unique ``(parent_id, slug)`` so two
+#     children of the *same* parent cannot share a slug (NULL parents ignored);
+#   * ``ix_destinations_slug``        - a *partial* unique index on ``slug``
+#     restricted to ``parent_id IS NULL`` so root countries stay unique too.
+# The partial predicate is provided per dialect (``sqlite_where`` /
+# ``postgresql_where``) so ``create_all`` and the Alembic revision agree.
+
+
+class DestinationType(str, enum.Enum):
+    COUNTRY = "country"
+    REGION = "region"
+    CITY = "city"
+
+
+class DestinationStatus(str, enum.Enum):
+    DRAFT = "draft"
+    PUBLISHED = "published"
+    HIDDEN = "hidden"
+    ARCHIVED = "archived"
+
+
+class DestinationLocale(str, enum.Enum):
+    EN = "en"
+    RU = "ru"
+    AZ = "az"
+    TR = "tr"
+
+
+class Destination(Base):
+    """A country, region or city in the canonical destination catalog.
+
+    ``status`` is the single visibility source (there is no separate
+    ``is_hidden`` flag); parent/type consistency (a city/region parent must be a
+    country) is validated at the application level, not by a database check.
+    """
+
+    __tablename__ = "destinations"
+    __table_args__ = (
+        Index("uq_destinations_parent_slug", "parent_id", "slug", unique=True),
+        Index(
+            "ix_destinations_slug",
+            "slug",
+            unique=True,
+            sqlite_where=text("parent_id IS NULL"),
+            postgresql_where=text("parent_id IS NULL"),
+        ),
+    )
+
+    id = Column(Integer, primary_key=True)
+    slug = Column(String, nullable=False)
+    destination_type = Column(Enum(DestinationType, native_enum=False), nullable=False, default=DestinationType.COUNTRY, index=True)
+    parent_id = Column(Integer, ForeignKey("destinations.id", ondelete="RESTRICT"), nullable=True, index=True)
+    status = Column(Enum(DestinationStatus, native_enum=False), nullable=False, default=DestinationStatus.DRAFT, index=True)
+    country_code = Column(String(2), nullable=True)
+    hero_image_url = Column(Text, nullable=True)
+    hero_prompt = Column(Text, nullable=True)
+    avg_price = Column(Float, nullable=True)
+    currency = Column(String, nullable=True, default="USD")
+    popularity = Column(Integer, nullable=False, default=0, index=True)
+    rating = Column(Float, nullable=True)
+    reviews_count = Column(Integer, nullable=False, default=0)
+    is_featured = Column(Boolean, nullable=False, default=False)
+    sort_order = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc), nullable=False)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc),
+        onupdate=lambda: datetime.datetime.now(datetime.timezone.utc),
+        nullable=False,
+    )
+
+    parent = relationship("Destination", remote_side=[id], back_populates="children")
+    children = relationship("Destination", back_populates="parent")
+    translations = relationship(
+        "DestinationTranslation", back_populates="destination", cascade="all, delete-orphan"
+    )
+    aliases = relationship(
+        "DestinationAlias", back_populates="destination", cascade="all, delete-orphan"
+    )
+
+
+class DestinationTranslation(Base):
+    """Per-locale editorial content for a single destination.
+
+    One row per ``(destination_id, locale)``. Free-form list fields
+    (``highlights``, ``tips``, ``facts``) follow the package convention and hold
+    JSON-encoded text.
+    """
+
+    __tablename__ = "destination_translations"
+    __table_args__ = (
+        Index("uq_destination_translations_destination_locale", "destination_id", "locale", unique=True),
+    )
+
+    id = Column(Integer, primary_key=True)
+    destination_id = Column(Integer, ForeignKey("destinations.id", ondelete="CASCADE"), nullable=False)
+    locale = Column(Enum(DestinationLocale, native_enum=False), nullable=False, index=True)
+    name = Column(String, nullable=False)
+    tagline = Column(String, nullable=True)
+    description = Column(Text, nullable=True)
+    best_season_text = Column(Text, nullable=True)
+    visa_info = Column(Text, nullable=True)
+    weather = Column(Text, nullable=True)
+    highlights = Column(Text, nullable=True)
+    tips = Column(Text, nullable=True)
+    facts = Column(Text, nullable=True)
+    meta_title = Column(String, nullable=True)
+    meta_description = Column(Text, nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc), nullable=False)
+    updated_at = Column(
+        DateTime,
+        default=lambda: datetime.datetime.now(datetime.timezone.utc),
+        onupdate=lambda: datetime.datetime.now(datetime.timezone.utc),
+        nullable=False,
+    )
+
+    destination = relationship("Destination", back_populates="translations")
+
+
+class DestinationAlias(Base):
+    """Lookup alias for a destination (e.g. "Türkiye" -> "turkey").
+
+    Uniqueness strategy: ``alias`` stores a *normalized* string (lower-cased,
+    whitespace-collapsed, diacritics folded at the application level) and is
+    globally unique, so a given text form maps to exactly one destination
+    regardless of language. ``locale`` is a nullable, informational hint about
+    which language the alias belongs to and deliberately does NOT participate in
+    the unique key (a NULL locale would defeat a composite unique index on both
+    SQLite and PostgreSQL). Aliases are curated, never auto-created from package
+    text.
+    """
+
+    __tablename__ = "destination_aliases"
+
+    id = Column(Integer, primary_key=True)
+    destination_id = Column(Integer, ForeignKey("destinations.id", ondelete="CASCADE"), nullable=False, index=True)
+    alias = Column(String, nullable=False, index=True, unique=True)
+    locale = Column(Enum(DestinationLocale, native_enum=False), nullable=True)
+    created_at = Column(DateTime, default=lambda: datetime.datetime.now(datetime.timezone.utc), nullable=False)
+
+    destination = relationship("Destination", back_populates="aliases")

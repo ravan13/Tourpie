@@ -10,7 +10,7 @@ from .. import models, schemas, database, auth
 from ..deps import _normalize_agency_status, get_current_user, require_approved_agency
 from ..privacy import is_anonymized_user
 from ..services import storage
-from .packages import _today_utc
+from .packages import _today_utc, _validate_capacity_override
 import logging
 import os
 import secrets
@@ -735,6 +735,10 @@ def upsert_availability(
         d = date.fromisoformat(body.date)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid date")
+    # Validate before touching the session so an invalid override leaves no
+    # partial row; the same helper the package-scope endpoint uses keeps both
+    # availability scopes consistent (reject bools, negatives and >1_000_000).
+    capacity = _validate_capacity_override(body.capacity_override)
     row = (
         db.query(models.AgencyAvailability)
         .filter(models.AgencyAvailability.agency_id == agency_id)
@@ -746,7 +750,7 @@ def upsert_availability(
         db.add(row)
     if body.is_blocked is not None:
         row.is_blocked = bool(body.is_blocked)
-    row.capacity_override = body.capacity_override
+    row.capacity_override = capacity
     db.commit()
     db.refresh(row)
     return row

@@ -1,5 +1,6 @@
 from fastapi import APIRouter, Depends, HTTPException, status as http_status
 from sqlalchemy.orm import Session
+from sqlalchemy import func, or_
 from typing import List
 import datetime
 import json
@@ -7,7 +8,7 @@ import secrets
 from sqlalchemy.orm import joinedload
 from .. import models, schemas, database
 from ..deps import get_current_user, require_approved_agency, _role_value
-from .packages import _normalize_currency, _resolve_unit_price, _apply_lifecycle_updates, _normalize_status, _today_utc
+from .packages import _normalize_currency, _resolve_unit_price, _apply_lifecycle_updates, _stored_status, _today_utc
 
 router = APIRouter()
 
@@ -49,6 +50,111 @@ def _authorize_booking_agency(db: Session, user: models.User, booking: models.Bo
     if not booking.package or booking.package.agency_id != acting_agency.id:
         raise HTTPException(status_code=403, detail="Not allowed to modify this booking")
     return acting_agency
+
+# --- Capacity enforcement (Sprint 3.3.4) ----------------------------------- #
+#
+# A booking reserves seats for its ``travel_date`` on the package it belongs to.
+# Capacity for a package/day is resolved from ``PackageAvailability``:
+#   * a blocked day never accepts new bookings;
+#   * a day's ``capacity_override`` (when present) replaces the baseline;
+#   * otherwise the package's baseline ``capacity`` is used;
+#   * when neither exists the package stays unlimited (previous behaviour).
+# Live bookings consume capacity; only the terminal releasing statuses below
+# return their seats. This is deliberately fail-closed: any status not listed is
+# treated as still consuming, so an unknown/future status never overbooks.
+
+_NON_CONSUMING_BOOKING_STATUSES = (
+    models.BookingStatus.CANCELLED.value,
+    models.BookingStatus.REJECTED.value,
+    models.BookingStatus.REFUNDED.value,
+)
+
+
+def _validate_booking_quantity(quantity) -> int:
+    """Reject a booking quantity that is not a positive whole number."""
+    if isinstance(quantity, bool) or not isinstance(quantity, int):
+        raise HTTPException(status_code=400, detail="Invalid number of people")
+    if quantity < 1:
+        raise HTTPException(status_code=400, detail="Invalid number of people")
+    return quantity
+
+
+def _lock_package_for_booking(db: Session, package_id: int) -> None:
+    """Take a per-package row lock so concurrent bookings serialise.
+
+    On PostgreSQL ``SELECT ... FOR UPDATE`` blocks a competing transaction until
+    the current one commits, making the capacity check and the caller's insert
+    atomic for that package. SQLite does not support ``FOR UPDATE`` (the clause
+    is omitted by the dialect) and serialises writes itself, so the call degrades
+    to a plain read there. Only the single package being booked is locked, so
+    unrelated packages are never blocked and no cross-package lock ordering (and
+    therefore no deadlock) is introduced.
+    """
+    (
+        db.query(models.Package)
+        .filter(models.Package.id == package_id)
+        .with_for_update()
+        .first()
+    )
+
+
+def _package_day_capacity(db: Session, package, day: datetime.date):
+    """Return ``(is_blocked, capacity)`` for a package on one calendar day.
+
+    ``capacity`` is ``None`` when the package is unlimited for that day (no
+    per-day override and no baseline ``capacity``).
+    """
+    entry = (
+        db.query(models.PackageAvailability)
+        .filter(models.PackageAvailability.package_id == package.id)
+        .filter(models.PackageAvailability.date == day)
+        .first()
+    )
+    blocked = bool(entry.is_blocked) if entry is not None else False
+    capacity = None
+    if entry is not None and entry.capacity_override is not None:
+        capacity = entry.capacity_override
+    else:
+        base = getattr(package, "capacity", None)
+        if isinstance(base, int) and not isinstance(base, bool):
+            capacity = base
+    return blocked, capacity
+
+
+def _consumed_capacity(db: Session, package_id: int, day: datetime.date) -> int:
+    """Total people already reserved by live bookings for a package/day."""
+    consuming = or_(
+        models.Booking.status.is_(None),
+        models.Booking.status.notin_(list(_NON_CONSUMING_BOOKING_STATUSES)),
+    )
+    total = (
+        db.query(func.coalesce(func.sum(models.Booking.number_of_people), 0))
+        .filter(models.Booking.package_id == package_id)
+        .filter(func.date(models.Booking.travel_date) == day)
+        .filter(consuming)
+        .scalar()
+    )
+    return int(total or 0)
+
+
+def _enforce_booking_capacity(db: Session, package, day: datetime.date, quantity) -> None:
+    """Validate a booking quantity against remaining capacity.
+
+    Locks the package row first so the read of existing bookings and the caller's
+    subsequent insert commit inside one serialised transaction. Returns normally
+    when the request fits (or the package is unlimited); raises HTTP 400 for a
+    blocked day or an over-capacity request.
+    """
+    _lock_package_for_booking(db, package.id)
+    blocked, capacity = _package_day_capacity(db, package, day)
+    if blocked:
+        raise HTTPException(status_code=400, detail="Selected date is not available")
+    if capacity is None:
+        return
+    remaining = capacity - _consumed_capacity(db, package.id, day)
+    if quantity > remaining:
+        raise HTTPException(status_code=400, detail="Not enough availability for the selected date")
+
 
 @router.get("", response_model=List[schemas.Booking])
 @router.get("/", response_model=List[schemas.Booking])
@@ -113,10 +219,11 @@ def create_booking(
     package = db.query(models.Package).filter(models.Package.id == booking.package_id).first()
     if not package:
         raise HTTPException(status_code=404, detail="Package not found")
-    if _normalize_status(getattr(package, "status", None)) != "active":
+    if _stored_status(package) != "active":
         raise HTTPException(status_code=400, detail="Package is not bookable")
     today = _today_utc()
     travel_day = booking.travel_date.date() if booking.travel_date else None
+    _validate_booking_quantity(booking.number_of_people)
     if travel_day:
         start_date = getattr(package, "start_date", None)
         end_date = getattr(package, "end_date", None)
@@ -126,6 +233,7 @@ def create_booking(
             raise HTTPException(status_code=400, detail="Selected date is after package end date")
         if end_date and isinstance(end_date, datetime.date) and end_date < today:
             raise HTTPException(status_code=400, detail="Package is expired")
+        _enforce_booking_capacity(db, package, travel_day, booking.number_of_people)
 
     resolved_currency = _normalize_currency(getattr(booking, "currency", None)) or _normalize_currency(getattr(package, "base_currency", None)) or "USD"
     unit_price = _resolve_unit_price(package, resolved_currency)
@@ -160,10 +268,11 @@ def initiate_payment(
     package = db.query(models.Package).filter(models.Package.id == payload.package_id).first()
     if not package:
         raise HTTPException(status_code=404, detail="Package not found")
-    if _normalize_status(getattr(package, "status", None)) != "active":
+    if _stored_status(package) != "active":
         raise HTTPException(status_code=400, detail="Package is not bookable")
     today = _today_utc()
     travel_day = payload.travel_date.date() if payload.travel_date else None
+    _validate_booking_quantity(payload.number_of_people)
     if travel_day:
         start_date = getattr(package, "start_date", None)
         end_date = getattr(package, "end_date", None)
@@ -173,6 +282,7 @@ def initiate_payment(
             raise HTTPException(status_code=400, detail="Selected date is after package end date")
         if end_date and isinstance(end_date, datetime.date) and end_date < today:
             raise HTTPException(status_code=400, detail="Package is expired")
+        _enforce_booking_capacity(db, package, travel_day, payload.number_of_people)
 
     resolved_currency = _normalize_currency(getattr(payload, "currency", None)) or _normalize_currency(getattr(package, "base_currency", None)) or "USD"
     unit_price = _resolve_unit_price(package, resolved_currency)

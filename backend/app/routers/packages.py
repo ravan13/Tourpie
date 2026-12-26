@@ -9,9 +9,11 @@ import os
 import re
 import threading
 import time
+from urllib.parse import urlparse
 from .. import models, schemas, database
 from ..deps import get_current_user, get_optional_user, require_approved_agency, _role_value
 from ..privacy import is_anonymized_user
+from ..services import storage
 
 router = APIRouter()
 
@@ -26,7 +28,28 @@ USD_RATES = {
 
 _LINK_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
-PACKAGE_STATUSES = {"draft", "active", "expired", "archived"}
+#: Canonical package statuses. ``pending`` and ``rejected`` are moderation states
+#: owned by admins; ``expired`` and ``archived`` are lifecycle states.
+PACKAGE_STATUSES = {"draft", "pending", "active", "rejected", "archived", "expired"}
+
+#: Statuses an agency may never assign to its own package through the generic
+#: status endpoint. Publishing (``active``), the review queue (``pending``), the
+#: review outcome (``rejected``) and system-managed expiry are moderation
+#: concerns: an agency must go through ``POST /{id}/submit`` and an admin
+#: decision instead.
+AGENCY_RESTRICTED_STATUSES = {"pending", "active", "rejected", "expired"}
+
+#: Legal status transitions for an agency-owned package. Admins are trusted and
+#: keep unrestricted status control; the dedicated moderation endpoints enforce
+#: the review transitions (``pending`` -> ``active`` / ``rejected``).
+_ALLOWED_STATUS_TRANSITIONS = {
+    "draft": {"draft", "pending", "archived"},
+    "pending": {"pending", "active", "rejected", "draft"},
+    "active": {"active", "draft", "archived", "expired"},
+    "rejected": {"rejected", "pending", "draft"},
+    "archived": {"archived", "draft", "active"},
+    "expired": {"expired", "archived", "draft"},
+}
 
 def _now_utc() -> datetime.datetime:
     return datetime.datetime.now(datetime.timezone.utc)
@@ -50,9 +73,57 @@ def _public_review_author(user: Optional[models.User]) -> Optional[schemas.UserP
 def _today_utc() -> datetime.date:
     return _now_utc().date()
 
-def _normalize_status(value: str | None) -> str:
-    v = (value or "active").strip().lower()
-    return v if v in PACKAGE_STATUSES else "active"
+class InvalidPackageStatus(ValueError):
+    """Raised when a value is not one of the canonical ``PACKAGE_STATUSES``."""
+
+
+def _normalize_status(value) -> str:
+    """Return the canonical package status for ``value``.
+
+    ``None``, blank and unrecognized values are *rejected* with
+    :class:`InvalidPackageStatus`; they are never silently coerced to ``active``.
+    Callers reading a persisted column must use :func:`_stored_status`, which
+    tolerates legacy/unknown data instead of raising.
+    """
+    normalized = getattr(value, "value", value)
+    if normalized is None:
+        raise InvalidPackageStatus("A package status is required")
+    candidate = str(normalized).strip().lower()
+    if candidate not in PACKAGE_STATUSES:
+        raise InvalidPackageStatus(f"Unrecognized package status: {candidate!r}")
+    return candidate
+
+
+def _stored_status(pkg) -> Optional[str]:
+    """Best-effort canonical status of a persisted package.
+
+    Returns ``None`` when the stored value is missing or is not a canonical
+    status, so read paths (public visibility, booking eligibility, lifecycle)
+    stay fail-closed without raising on legacy data.
+    """
+    raw = getattr(pkg, "status", None)
+    if raw is None:
+        return None
+    candidate = str(getattr(raw, "value", raw)).strip().lower()
+    return candidate if candidate in PACKAGE_STATUSES else None
+
+
+def _ensure_status_transition(old_status: str, new_status: str) -> None:
+    """Reject an illegal agency-owned status transition with HTTP 400."""
+    allowed = _ALLOWED_STATUS_TRANSITIONS.get(old_status)
+    if allowed is None or new_status not in allowed:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid status transition: {old_status} -> {new_status}",
+        )
+
+
+def _require_admin(user) -> None:
+    """Reject any caller that does not hold the ``admin`` role."""
+    if _role_value(user) != "admin":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Admin access required"
+        )
 
 def _agency_is_publicly_active(agency) -> bool:
     """True only when an ``Agency`` row exists and is canonically ``active``.
@@ -87,8 +158,7 @@ def _apply_public_agency_scope(query):
 
 
 def _is_publicly_visible(pkg) -> bool:
-    status_value = _normalize_status(getattr(pkg, "status", None))
-    if status_value != "active":
+    if _stored_status(pkg) != "active":
         return False
     if not _agency_is_publicly_active(getattr(pkg, "agency", None)):
         return False
@@ -191,7 +261,7 @@ def _run_lifecycle_updates(db: Session):
     )
     changed = False
     for p in expiring:
-        old = _normalize_status(getattr(p, "status", None))
+        old = _stored_status(p) or "active"
         if old != "expired" and old != "archived":
             p.status = "expired"
             p.updated_at = _now_utc()
@@ -211,7 +281,7 @@ def _run_lifecycle_updates(db: Session):
         .all()
     )
     for p in to_archive:
-        old = _normalize_status(getattr(p, "status", None))
+        old = _stored_status(p) or "active"
         if old != "archived":
             p.status = "archived"
             p.archived_at = _now_utc()
@@ -388,6 +458,90 @@ def _coerce_string_list(value) -> list[str]:
 def _serialize_text_list(value) -> str:
     return json.dumps(_coerce_string_list(value))
 
+
+#: Caps guarding the package included/excluded service lists against abusive payloads.
+PACKAGE_SERVICE_ITEMS_MAX = 50
+PACKAGE_SERVICE_ITEM_MAX_LENGTH = 200
+
+#: URL schemes that are never acceptable as a package image reference.
+_UNSAFE_IMAGE_URL_SCHEMES = {"data", "javascript", "vbscript", "file", "blob", "about"}
+
+#: Storage-key prefix owned by the secure package-image upload policy.
+_PACKAGE_IMAGE_KEY_PREFIX = "uploads/packages/"
+
+
+def _validate_service_items(items: List[str], field: str) -> List[str]:
+    """Validate an included/excluded service list, preserving order.
+
+    Rejects payloads that exceed the item-count cap or the per-item length cap so a
+    single package cannot be used to store unbounded text.
+    """
+    if len(items) > PACKAGE_SERVICE_ITEMS_MAX:
+        raise HTTPException(status_code=400, detail=f"Too many {field} items")
+    for item in items:
+        if len(item) > PACKAGE_SERVICE_ITEM_MAX_LENGTH:
+            raise HTTPException(status_code=400, detail=f"{field} item is too long")
+    return items
+
+
+def _package_image_storage_key(url: str) -> Optional[str]:
+    """Return the ``uploads/packages/<agency_id>/...`` key referenced by ``url``.
+
+    Handles both bare storage keys (local provider without a public base URL) and
+    absolute public URLs whose path embeds the package-upload prefix. Returns ``None``
+    when the value does not reference a managed package upload.
+    """
+    marker_index = url.find(_PACKAGE_IMAGE_KEY_PREFIX)
+    if marker_index == -1:
+        return None
+    candidate = url[marker_index:].split("?", 1)[0].split("#", 1)[0]
+    try:
+        return storage.normalize_key(candidate)
+    except storage.InvalidStorageKeyError:
+        return None
+
+
+def _validate_package_image_url(raw, acting_agency: Optional[models.Agency]) -> None:
+    """Reject unsafe package image references and cross-agency uploads.
+
+    Only ``http`` / ``https`` URLs and managed relative storage keys are accepted, so
+    ``data:``, ``javascript:`` and other unsafe schemes can never be persisted. When the
+    reference points at a managed package upload, the owning agency embedded in the key
+    must match the acting agency, so one agency cannot attach another agency's uploaded
+    image. Admins (``acting_agency`` is ``None``) are exempt from the ownership check.
+    """
+    if not isinstance(raw, str):
+        return
+    value = raw.strip()
+    if not value:
+        return
+    if value.lower().startswith("data:"):
+        raise HTTPException(status_code=400, detail="Package image data URLs are not allowed")
+
+    scheme = value.split(":", 1)[0].lower() if ":" in value.split("/", 1)[0] else ""
+    if scheme:
+        if scheme not in ("http", "https"):
+            raise HTTPException(status_code=400, detail="Unsafe package image URL")
+        if urlparse(value).scheme.lower() not in ("http", "https"):
+            raise HTTPException(status_code=400, detail="Unsafe package image URL")
+    elif not value.startswith("uploads/"):
+        raise HTTPException(status_code=400, detail="Invalid package image URL")
+
+    key = _package_image_storage_key(value)
+    if key is not None and acting_agency is not None:
+        parts = key.split("/")
+        owner_id = parts[2] if len(parts) > 2 else None
+        if owner_id != str(acting_agency.id):
+            raise HTTPException(status_code=403, detail="Cannot attach another agency's image")
+
+
+def _validate_package_image_urls(image_url, images, acting_agency: Optional[models.Agency]) -> None:
+    """Validate every package image reference (cover image plus gallery)."""
+    _validate_package_image_url(image_url, acting_agency)
+    if isinstance(images, list):
+        for image in images:
+            _validate_package_image_url(image, acting_agency)
+
 def _resolve_unit_price(pkg, currency: str | None) -> float:
     requested = _normalize_currency(currency) or _normalize_currency(getattr(pkg, "base_currency", None)) or "USD"
     base_currency = _normalize_currency(getattr(pkg, "base_currency", None)) or "USD"
@@ -516,6 +670,8 @@ def _price_prefilter_condition(lower, upper):
 def format_package(pkg):
     pkg.images = _coerce_string_list(getattr(pkg, "images", None))
     pkg.highlights = _coerce_string_list(getattr(pkg, "highlights", None))
+    pkg.included_services = _coerce_string_list(getattr(pkg, "included_services", None))
+    pkg.excluded_services = _coerce_string_list(getattr(pkg, "excluded_services", None))
 
     if getattr(pkg, "prices", None) and isinstance(pkg.prices, str):
         try:
@@ -542,6 +698,191 @@ def _resolve_acting_agency(db: Session, user: models.User) -> Optional[models.Ag
     if _role_value(user) == "admin":
         return None
     return require_approved_agency(user=user, db=db)
+
+
+# --- Package availability management (Sprint 3.3.3) ------------------------- #
+#
+# A package owns its own operational availability (``PackageAvailability``),
+# separate from agency-wide availability (``AgencyAvailability``). These rows
+# drive booking capacity: ``bookings._enforce_booking_capacity`` (Sprint 3.3.4)
+# refuses a blocked day and treats a day's ``capacity_override`` as replacing
+# the package baseline capacity.
+
+def _parse_availability_date(value) -> datetime.date:
+    """Parse an ISO-8601 calendar date, rejecting anything else with HTTP 400."""
+    if not isinstance(value, str) or not value.strip():
+        raise HTTPException(status_code=400, detail="Invalid date")
+    try:
+        return datetime.date.fromisoformat(value.strip())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="Invalid date") from exc
+
+
+def _validate_capacity_override(value) -> Optional[int]:
+    """Validate a per-day capacity override, returning ``None`` for no override."""
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise HTTPException(status_code=400, detail="Invalid capacity override")
+    if value < 0:
+        raise HTTPException(status_code=400, detail="Capacity override cannot be negative")
+    if value > schemas.PACKAGE_AVAILABILITY_MAX_CAPACITY:
+        raise HTTPException(status_code=400, detail="Capacity override is too large")
+    return value
+
+
+def _get_manageable_package(db: Session, package_id: int, user: models.User) -> models.Package:
+    """Resolve a package the caller is allowed to manage, or raise 403/404.
+
+    Only the owning *approved* agency (delegated to ``require_approved_agency``)
+    or an admin may manage a package's operational data. A non-agency/non-admin
+    caller is refused with HTTP 403 ``Agency access required``; an agency acting
+    on another agency's package is refused with HTTP 403 ``Not allowed``; and a
+    missing package is HTTP 404. Ownership is checked against the authenticated
+    relationship, never a client-supplied value.
+    """
+    role_value = _role_value(user)
+    if role_value not in ("agency", "admin"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency access required")
+    acting_agency = _resolve_acting_agency(db, user)
+    pkg = db.query(models.Package).filter(models.Package.id == package_id).first()
+    if not pkg:
+        raise HTTPException(status_code=404, detail="Package not found")
+    if acting_agency is not None and pkg.agency_id != acting_agency.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
+    return pkg
+
+
+def _find_availability(db: Session, package_id: int, day: datetime.date):
+    return (
+        db.query(models.PackageAvailability)
+        .filter(models.PackageAvailability.package_id == package_id)
+        .filter(models.PackageAvailability.date == day)
+        .first()
+    )
+
+
+@router.get("/{package_id}/availability", response_model=List[schemas.PackageAvailability])
+def list_package_availability(
+    package_id: int,
+    start: Optional[str] = None,
+    end: Optional[str] = None,
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(database.get_db),
+):
+    """List a managed package's per-date availability entries (optionally ranged)."""
+    pkg = _get_manageable_package(db, package_id, user)
+    query = db.query(models.PackageAvailability).filter(
+        models.PackageAvailability.package_id == pkg.id
+    )
+    if start:
+        query = query.filter(models.PackageAvailability.date >= _parse_availability_date(start))
+    if end:
+        query = query.filter(models.PackageAvailability.date <= _parse_availability_date(end))
+    return query.order_by(models.PackageAvailability.date.asc()).all()
+
+
+@router.put("/{package_id}/availability", response_model=schemas.PackageAvailability)
+def upsert_package_availability(
+    package_id: int,
+    body: schemas.PackageAvailabilityUpsertRequest,
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(database.get_db),
+):
+    """Create or update a single package/date availability entry.
+
+    The unique ``(package_id, date)`` index guarantees at most one row per
+    package/day, so the write is an upsert: an existing row is updated in place
+    and a new one is inserted only when none exists. A concurrent insert that
+    loses the race on that unique index is caught and retried as an update.
+    """
+    pkg = _get_manageable_package(db, package_id, user)
+    day = _parse_availability_date(body.date)
+    capacity = _validate_capacity_override(body.capacity_override)
+    blocked = bool(body.is_blocked) if body.is_blocked is not None else None
+
+    row = _find_availability(db, pkg.id, day)
+    if row is None:
+        row = models.PackageAvailability(
+            package_id=pkg.id,
+            date=day,
+            is_blocked=blocked if blocked is not None else False,
+            capacity_override=capacity,
+            created_at=_now_utc(),
+            updated_at=_now_utc(),
+        )
+        db.add(row)
+        try:
+            db.commit()
+        except IntegrityError:
+            # Lost the unique-index race: fall back to updating the winning row.
+            db.rollback()
+            row = _find_availability(db, pkg.id, day)
+            if row is None:
+                raise
+            if blocked is not None:
+                row.is_blocked = blocked
+            row.capacity_override = capacity
+            row.updated_at = _now_utc()
+            db.commit()
+    else:
+        if blocked is not None:
+            row.is_blocked = blocked
+        row.capacity_override = capacity
+        row.updated_at = _now_utc()
+        db.commit()
+    db.refresh(row)
+    return row
+
+
+@router.delete("/{package_id}/availability/{date_str}")
+def delete_package_availability(
+    package_id: int,
+    date_str: str,
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(database.get_db),
+):
+    """Delete a single package/date availability entry."""
+    pkg = _get_manageable_package(db, package_id, user)
+    day = _parse_availability_date(date_str)
+    row = _find_availability(db, pkg.id, day)
+    if row is None:
+        raise HTTPException(status_code=404, detail="Availability entry not found")
+    db.delete(row)
+    db.commit()
+    return {"message": "Deleted"}
+
+
+@router.get("/{package_id}/moderation", response_model=schemas.PackageModerationInfo)
+def get_package_moderation(
+    package_id: int,
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(database.get_db),
+):
+    """Return a managed package's latest moderation outcome (rejection reason).
+
+    Only the owning approved agency or an admin may read this. The latest
+    rejection is chosen deterministically by ``created_at`` then ``id`` (both
+    descending). The public ``Package`` schema is deliberately untouched, so a
+    rejection reason is never exposed through list, search or detail responses.
+    """
+    pkg = _get_manageable_package(db, package_id, user)
+    latest = (
+        db.query(models.PackageStatusLog)
+        .filter(models.PackageStatusLog.package_id == pkg.id)
+        .filter(func.lower(models.PackageStatusLog.new_status) == "rejected")
+        .order_by(
+            models.PackageStatusLog.created_at.desc(),
+            models.PackageStatusLog.id.desc(),
+        )
+        .first()
+    )
+    return schemas.PackageModerationInfo(
+        package_id=pkg.id,
+        status=_stored_status(pkg),
+        rejection_reason=latest.reason if latest is not None else None,
+        rejected_at=latest.created_at if latest is not None else None,
+    )
 
 
 @router.get("/", response_model=List[schemas.Package])
@@ -1001,7 +1342,12 @@ def list_my_agency_packages(
     if max_price is not None:
         query = query.filter(models.Package.price <= float(max_price))
 
-    normalized_status = _normalize_status(status_filter) if status_filter else None
+    normalized_status = None
+    if status_filter:
+        try:
+            normalized_status = _normalize_status(status_filter)
+        except InvalidPackageStatus as exc:
+            raise HTTPException(status_code=400, detail="Invalid status filter") from exc
     if normalized_status:
         query = query.filter(models.Package.status == normalized_status)
 
@@ -1040,10 +1386,21 @@ def update_package_status(
     if acting_agency is not None and pkg.agency_id != acting_agency.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
 
-    new_status = _normalize_status(body.status)
-    if new_status not in PACKAGE_STATUSES:
-        raise HTTPException(status_code=400, detail="Invalid status")
-    old_status = _normalize_status(getattr(pkg, "status", None))
+    try:
+        new_status = _normalize_status(body.status)
+    except InvalidPackageStatus as exc:
+        raise HTTPException(status_code=400, detail="Invalid status") from exc
+    old_status = _stored_status(pkg) or "draft"
+
+    if acting_agency is not None:
+        # An agency may not publish, reject, queue or expire its own package;
+        # those are moderation decisions taken by an admin.
+        if new_status in AGENCY_RESTRICTED_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin approval required",
+            )
+        _ensure_status_transition(old_status, new_status)
 
     if new_status == "active":
         today = _today_utc()
@@ -1059,6 +1416,122 @@ def update_package_status(
         pkg.archived_at = None
 
     _log_status_change(db, pkg.id, old_status, new_status, body.reason, user.id)
+    db.commit()
+    db.refresh(pkg)
+    return format_package(pkg)
+
+@router.post("/{package_id}/submit", response_model=schemas.Package)
+def submit_package_for_review(
+    package_id: int,
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(database.get_db),
+):
+    """Submit a ``draft`` (or previously ``rejected``) package for admin review.
+
+    The owning ``active`` agency (or an admin) moves the package to ``pending``,
+    where it waits for a moderation decision. Publishing is never done here.
+    """
+    _apply_lifecycle_updates(db)
+    role_value = _role_value(user)
+    if role_value not in ("agency", "admin"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Agency access required")
+    acting_agency = _resolve_acting_agency(db, user)
+    pkg = db.query(models.Package).filter(models.Package.id == package_id).first()
+    if not pkg:
+        raise HTTPException(status_code=404, detail="Package not found")
+    if acting_agency is not None and pkg.agency_id != acting_agency.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
+
+    old_status = _stored_status(pkg) or "draft"
+    if old_status not in ("draft", "rejected"):
+        raise HTTPException(
+            status_code=400,
+            detail="Only draft or rejected packages can be submitted for review",
+        )
+    _ensure_status_transition(old_status, "pending")
+
+    pkg.status = "pending"
+    pkg.updated_at = _now_utc()
+    _log_status_change(db, pkg.id, old_status, "pending", "submitted", user.id)
+    db.commit()
+    db.refresh(pkg)
+    return format_package(pkg)
+
+@router.get("/pending", response_model=List[schemas.Package])
+def list_pending_packages(
+    skip: int = 0,
+    limit: int = 100,
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(database.get_db),
+):
+    """Admin-only review queue: packages awaiting a moderation decision."""
+    _require_admin(user)
+    _apply_lifecycle_updates(db)
+    packages = (
+        db.query(models.Package)
+        .options(joinedload(models.Package.agency))
+        .filter(models.Package.status == "pending")
+        .order_by(models.Package.updated_at.asc(), models.Package.id.asc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+    return [format_package(p) for p in packages]
+
+@router.post("/{package_id}/approve", response_model=schemas.Package)
+def approve_package(
+    package_id: int,
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(database.get_db),
+):
+    """Admin moderation: approve a ``pending`` package (``pending`` -> ``active``)."""
+    _require_admin(user)
+    _apply_lifecycle_updates(db)
+    pkg = db.query(models.Package).filter(models.Package.id == package_id).first()
+    if not pkg:
+        raise HTTPException(status_code=404, detail="Package not found")
+    old_status = _stored_status(pkg)
+    if old_status != "pending":
+        raise HTTPException(status_code=400, detail="Only pending packages can be approved")
+    _ensure_status_transition(old_status, "active")
+
+    today = _today_utc()
+    end_date = getattr(pkg, "end_date", None)
+    if end_date and isinstance(end_date, datetime.date) and end_date < today:
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot approve an expired package. Update end_date first.",
+        )
+
+    pkg.status = "active"
+    pkg.updated_at = _now_utc()
+    pkg.archived_at = None
+    _log_status_change(db, pkg.id, old_status, "active", "approved", user.id)
+    db.commit()
+    db.refresh(pkg)
+    return format_package(pkg)
+
+@router.post("/{package_id}/reject", response_model=schemas.Package)
+def reject_package(
+    package_id: int,
+    body: schemas.PackageRejectRequest,
+    user: models.User = Depends(get_current_user),
+    db: Session = Depends(database.get_db),
+):
+    """Admin moderation: reject a ``pending`` package with a mandatory reason."""
+    _require_admin(user)
+    _apply_lifecycle_updates(db)
+    pkg = db.query(models.Package).filter(models.Package.id == package_id).first()
+    if not pkg:
+        raise HTTPException(status_code=404, detail="Package not found")
+    old_status = _stored_status(pkg)
+    if old_status != "pending":
+        raise HTTPException(status_code=400, detail="Only pending packages can be rejected")
+    _ensure_status_transition(old_status, "rejected")
+
+    pkg.status = "rejected"
+    pkg.updated_at = _now_utc()
+    _log_status_change(db, pkg.id, old_status, "rejected", body.reason, user.id)
     db.commit()
     db.refresh(pkg)
     return format_package(pkg)
@@ -1081,11 +1554,19 @@ def duplicate_package(
     if acting_agency is not None and src.agency_id != acting_agency.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not allowed")
 
+    try:
+        duplicated_status = _normalize_status(body.status or "draft")
+    except InvalidPackageStatus as exc:
+        raise HTTPException(status_code=400, detail="Invalid status") from exc
+    if acting_agency is not None and duplicated_status in AGENCY_RESTRICTED_STATUSES:
+        # An agency copy always re-enters moderation as a draft.
+        duplicated_status = "draft"
+
     copied = models.Package(
         title=src.title,
         description=src.description,
         price=src.price,
-        status=_normalize_status(body.status or "draft"),
+        status=duplicated_status,
         pricing_mode=getattr(src, "pricing_mode", None),
         base_currency=getattr(src, "base_currency", None),
         prices=getattr(src, "prices", None),
@@ -1099,6 +1580,8 @@ def duplicate_package(
         image_url=src.image_url,
         images=_serialize_text_list(getattr(src, "images", None)),
         highlights=_serialize_text_list(getattr(src, "highlights", None)),
+        included_services=_serialize_text_list(getattr(src, "included_services", None)),
+        excluded_services=_serialize_text_list(getattr(src, "excluded_services", None)),
         category=src.category,
         agency_id=src.agency_id,
         created_at=_now_utc(),
@@ -1132,10 +1615,29 @@ def create_package(
         pkg_data["agency_id"] = acting_agency.id
     elif not pkg_data.get("agency_id"):
         raise HTTPException(status_code=400, detail="agency_id is required")
+    _validate_package_image_urls(
+        pkg_data.get("image_url"), pkg_data.get("images"), acting_agency
+    )
     pkg_data["images"] = _serialize_text_list(pkg_data.get("images"))
     pkg_data["highlights"] = _serialize_text_list(pkg_data.get("highlights"))
+    pkg_data["included_services"] = _serialize_text_list(
+        _validate_service_items(_coerce_string_list(pkg_data.get("included_services")), "included_services")
+    )
+    pkg_data["excluded_services"] = _serialize_text_list(
+        _validate_service_items(_coerce_string_list(pkg_data.get("excluded_services")), "excluded_services")
+    )
 
-    desired_status = _normalize_status(pkg_data.get("status"))
+    requested_status = pkg_data.get("status")
+    try:
+        desired_status = _normalize_status(
+            requested_status if requested_status is not None else "draft"
+        )
+    except InvalidPackageStatus as exc:
+        raise HTTPException(status_code=400, detail="Invalid status") from exc
+    if acting_agency is not None and desired_status in AGENCY_RESTRICTED_STATUSES:
+        # An agency always creates a draft; publishing requires the moderation
+        # flow (``POST /{id}/submit`` then an admin approval).
+        desired_status = "draft"
     pkg_data["status"] = desired_status
     today = _today_utc()
     end_date = pkg_data.get("end_date")
@@ -1173,7 +1675,7 @@ def create_package(
     db.commit()
     db.refresh(db_package)
     
-    _log_status_change(db, db_package.id, None, _normalize_status(getattr(db_package, "status", None)), "created", user.id)
+    _log_status_change(db, db_package.id, None, _stored_status(db_package) or "draft", "created", user.id)
     db.commit()
     return format_package(db_package)
 
@@ -1198,11 +1700,35 @@ def update_package(
     pkg_data = package.model_dump()
     if acting_agency is not None:
         pkg_data["agency_id"] = db_package.agency_id
+    _validate_package_image_urls(
+        pkg_data.get("image_url"), pkg_data.get("images"), acting_agency
+    )
     pkg_data["images"] = _serialize_text_list(pkg_data.get("images"))
     pkg_data["highlights"] = _serialize_text_list(pkg_data.get("highlights"))
+    pkg_data["included_services"] = _serialize_text_list(
+        _validate_service_items(_coerce_string_list(pkg_data.get("included_services")), "included_services")
+    )
+    pkg_data["excluded_services"] = _serialize_text_list(
+        _validate_service_items(_coerce_string_list(pkg_data.get("excluded_services")), "excluded_services")
+    )
 
-    old_status = _normalize_status(getattr(db_package, "status", None))
-    new_status = _normalize_status(pkg_data.get("status"))
+    old_status = _stored_status(db_package) or "draft"
+    requested_status = pkg_data.get("status")
+    try:
+        new_status = _normalize_status(
+            requested_status if requested_status is not None else old_status
+        )
+    except InvalidPackageStatus as exc:
+        raise HTTPException(status_code=400, detail="Invalid status") from exc
+    if acting_agency is not None and new_status != old_status:
+        # An agency edit must not publish, reject, queue or expire its own
+        # package; those transitions belong to the moderation flow.
+        if new_status in AGENCY_RESTRICTED_STATUSES:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Admin approval required",
+            )
+        _ensure_status_transition(old_status, new_status)
     pkg_data["status"] = new_status
     today = _today_utc()
     end_date = pkg_data.get("end_date")
@@ -1241,7 +1767,7 @@ def update_package(
         
     db.commit()
     db.refresh(db_package)
-    final_status = _normalize_status(getattr(db_package, "status", None))
+    final_status = _stored_status(db_package) or old_status
     if final_status != old_status:
         _log_status_change(db, db_package.id, old_status, final_status, "updated", user.id)
         db.commit()

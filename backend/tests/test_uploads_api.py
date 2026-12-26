@@ -478,5 +478,144 @@ class R2PrivateUploadRegressionTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 401)
 
 
+# --------------------------------------------------------------------------- #
+# Sprint 3.3.2 - package_image policy and secure package image upload
+# --------------------------------------------------------------------------- #
+class PackageImagePolicyTests(unittest.TestCase):
+    def test_package_image_purpose_is_public_images_only_agency_owned(self):
+        policy = uploads._resolve_policy("package_image")
+        self.assertEqual(policy.name, uploads.UPLOAD_PURPOSE_PACKAGE_IMAGE)
+        self.assertEqual(policy.visibility, storage.VISIBILITY_PUBLIC)
+        self.assertEqual(policy.allowed_types, storage.IMAGE_MIME_EXTENSIONS)
+        self.assertEqual(policy.key_prefix, "uploads/packages")
+        self.assertTrue(policy.require_agency)
+
+    def test_package_image_purpose_aliases(self):
+        for alias in ("package_image", "package-image", "PACKAGE_IMAGE", "package", "packageimage"):
+            with self.subTest(alias=alias):
+                self.assertEqual(
+                    uploads._resolve_policy(alias).name, uploads.UPLOAD_PURPOSE_PACKAGE_IMAGE
+                )
+
+    def test_unknown_purpose_still_fails_closed(self):
+        # A blank purpose must remain the private booking_document default.
+        self.assertEqual(
+            uploads._resolve_policy(None).name, uploads.UPLOAD_PURPOSE_BOOKING_DOCUMENT
+        )
+
+    def test_package_image_default_size_cap_is_at_most_10mb(self):
+        self.assertLessEqual(uploads.MAX_PACKAGE_IMAGE_UPLOAD_BYTES, 10 * 1024 * 1024)
+
+
+class PackageImageUploadTests(StorageSandboxMixin, unittest.TestCase):
+    def _upload(self, upload, *, db=None, who=AGENCY_USER):
+        return uploads.upload_file(
+            file=upload,
+            purpose="package_image",
+            db=db or FakeDb(agency=ACTIVE_AGENCY),
+            user=who,
+        )
+
+    def test_accepts_jpeg_png_and_webp(self):
+        cases = [
+            ("cover.jpg", "image/jpeg", JPEG_BYTES),
+            ("cover.png", "image/png", PNG_BYTES),
+            ("cover.webp", "image/webp", WEBP_BYTES),
+        ]
+        for filename, content_type, payload in cases:
+            with self.subTest(content_type=content_type):
+                result = self._upload(
+                    make_upload(payload, filename=filename, content_type=content_type)
+                )
+                self.assertIn(f"uploads/packages/{ACTIVE_AGENCY.id}/", result["file_url"])
+                self.assertEqual(result["url"], result["file_url"])
+                self.assertTrue((self.root / result["file_url"]).is_file())
+
+    def test_declared_mime_mismatch_rejected(self):
+        with self.assertRaises(HTTPException) as ctx:
+            self._upload(make_upload(JPEG_BYTES, filename="cover.png", content_type="image/png"))
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_invalid_magic_bytes_rejected(self):
+        with self.assertRaises(HTTPException) as ctx:
+            self._upload(make_upload(HTML_BYTES, filename="cover.png", content_type="image/png"))
+        self.assertEqual(ctx.exception.status_code, 400)
+
+    def test_oversized_image_rejected(self):
+        policy = _replace_policy(uploads.UPLOAD_PURPOSE_PACKAGE_IMAGE, max_bytes=8)
+        with patch.dict(uploads.UPLOAD_POLICIES, {uploads.UPLOAD_PURPOSE_PACKAGE_IMAGE: policy}):
+            with self.assertRaises(HTTPException) as ctx:
+                self._upload(make_upload(PNG_BYTES, filename="cover.png", content_type="image/png"))
+        self.assertEqual(ctx.exception.status_code, 400)
+        self.assertIn("large", ctx.exception.detail.lower())
+
+    def test_traversal_filename_is_sanitized(self):
+        result = self._upload(
+            make_upload(PNG_BYTES, filename="../../../etc/passwd.png", content_type="image/png")
+        )
+        self.assertNotIn("..", result["file_url"])
+        self.assertTrue(result["file_url"].endswith(".png"))
+
+    def test_rejects_non_agency_caller(self):
+        with self.assertRaises(HTTPException) as ctx:
+            self._upload(
+                make_upload(PNG_BYTES, filename="cover.png", content_type="image/png"),
+                db=FakeDb(),
+                who=CUSTOMER_USER,
+            )
+        self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_rejects_inactive_agency(self):
+        with self.assertRaises(HTTPException) as ctx:
+            self._upload(
+                make_upload(PNG_BYTES, filename="cover.png", content_type="image/png"),
+                db=FakeDb(agency=PENDING_AGENCY),
+                who=AGENCY_USER,
+            )
+        self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_stored_key_is_owned_by_the_uploading_agency(self):
+        result = self._upload(
+            make_upload(PNG_BYTES, filename="cover.png", content_type="image/png")
+        )
+        key = result["file_url"]
+        self.assertTrue(key.startswith("uploads/packages/"))
+        # The agency id segment is the authenticated agency, never a client value.
+        self.assertEqual(key.split("/")[2], str(ACTIVE_AGENCY.id))
+
+    def test_public_provider_url_is_preserved(self):
+        remote = FakeRemoteStorage(payload=PNG_BYTES)
+        with patch.object(uploads.storage, "get_storage", return_value=remote):
+            result = self._upload(
+                make_upload(PNG_BYTES, filename="cover.png", content_type="image/png")
+            )
+        self.assertTrue(
+            result["file_url"].startswith(FakeRemoteStorage.PUBLIC_BASE + "/uploads/packages/")
+        )
+
+    def test_uploaded_image_is_served_publicly_and_policy_resolves(self):
+        result = self._upload(
+            make_upload(PNG_BYTES, filename="cover.png", content_type="image/png")
+        )
+        key = result["file_url"]
+        # The serving route maps the key back to the public package_image policy.
+        policy = uploads._policy_for_key(storage.normalize_key(key))
+        self.assertIsNotNone(policy)
+        self.assertEqual(policy.visibility, storage.VISIBILITY_PUBLIC)
+        response = uploads.serve_upload(key=key, db=FakeDb(), user=None)
+        self.assertIsInstance(response, FileResponse)
+        self.assertEqual(response.media_type, "image/png")
+
+    def test_package_prefix_does_not_collide_with_agency_media(self):
+        self.assertIs(
+            uploads._policy_for_key("uploads/agency_media/5/x.png"),
+            uploads.UPLOAD_POLICIES[uploads.UPLOAD_PURPOSE_AGENCY_MEDIA],
+        )
+        self.assertIs(
+            uploads._policy_for_key("uploads/packages/5/x.png"),
+            uploads.UPLOAD_POLICIES[uploads.UPLOAD_PURPOSE_PACKAGE_IMAGE],
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

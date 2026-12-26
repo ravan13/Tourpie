@@ -2,10 +2,11 @@
 
 Builds on :mod:`app.services.storage` so the same provider selection, magic-byte
 validation and streamed writes that back the agency application flow also back every
-upload. Two policies exist, and their **visibility is decided on the server** - the
+upload. Three policies exist, and their **visibility is decided on the server** - the
 client can never request one:
 
 * ``agency_media``     - public, images only, stored under ``uploads/agency_media/<agency_id>``.
+* ``package_image``    - public, images only, stored under ``uploads/packages/<agency_id>``.
 * ``booking_document`` - private, documents only, stored under
   ``uploads/booking_documents/<user_id>``.
 
@@ -43,6 +44,7 @@ STAFF_ROLES = ("agency", "admin")
 
 # --- Policies ---------------------------------------------------------------------
 UPLOAD_PURPOSE_AGENCY_MEDIA = "agency_media"
+UPLOAD_PURPOSE_PACKAGE_IMAGE = "package_image"
 UPLOAD_PURPOSE_BOOKING_DOCUMENT = "booking_document"
 # Fail closed: an upload that does not name a policy is treated as a private document so
 # nothing is ever published without an explicit, server-validated intent.
@@ -51,6 +53,8 @@ DEFAULT_UPLOAD_PURPOSE = UPLOAD_PURPOSE_BOOKING_DOCUMENT
 _PURPOSE_ALIASES = {
     "media": UPLOAD_PURPOSE_AGENCY_MEDIA,
     "agencymedia": UPLOAD_PURPOSE_AGENCY_MEDIA,
+    "package": UPLOAD_PURPOSE_PACKAGE_IMAGE,
+    "packageimage": UPLOAD_PURPOSE_PACKAGE_IMAGE,
     "document": UPLOAD_PURPOSE_BOOKING_DOCUMENT,
     "documents": UPLOAD_PURPOSE_BOOKING_DOCUMENT,
     "booking": UPLOAD_PURPOSE_BOOKING_DOCUMENT,
@@ -59,6 +63,9 @@ _PURPOSE_ALIASES = {
 
 MAX_AGENCY_MEDIA_UPLOAD_BYTES = max(
     1024, int(os.getenv("MAX_AGENCY_MEDIA_UPLOAD_BYTES", str(20 * 1024 * 1024)))
+)
+MAX_PACKAGE_IMAGE_UPLOAD_BYTES = max(
+    1024, int(os.getenv("MAX_PACKAGE_IMAGE_UPLOAD_BYTES", str(10 * 1024 * 1024)))
 )
 MAX_BOOKING_DOCUMENT_UPLOAD_BYTES = max(
     1024, int(os.getenv("MAX_BOOKING_DOCUMENT_UPLOAD_BYTES", str(10 * 1024 * 1024)))
@@ -88,6 +95,14 @@ UPLOAD_POLICIES = {
         allowed_types=storage.IMAGE_MIME_EXTENSIONS,
         max_bytes=MAX_AGENCY_MEDIA_UPLOAD_BYTES,
         key_prefix="uploads/agency_media",
+        require_agency=True,
+    ),
+    UPLOAD_PURPOSE_PACKAGE_IMAGE: UploadPolicy(
+        name=UPLOAD_PURPOSE_PACKAGE_IMAGE,
+        visibility=storage.VISIBILITY_PUBLIC,
+        allowed_types=storage.IMAGE_MIME_EXTENSIONS,
+        max_bytes=MAX_PACKAGE_IMAGE_UPLOAD_BYTES,
+        key_prefix="uploads/packages",
         require_agency=True,
     ),
     UPLOAD_PURPOSE_BOOKING_DOCUMENT: UploadPolicy(
@@ -176,8 +191,9 @@ def upload_file(
     """
     policy = _resolve_policy(purpose)
 
-    # Authorization: public agency media requires an *active* agency owned by the caller;
-    # private booking documents require the staff roles the booking link endpoint accepts.
+    # Authorization: public agency media / package images require an *active* agency
+    # owned by the caller; private booking documents require the staff roles the booking
+    # link endpoint accepts.
     if policy.require_agency:
         owner_id = require_approved_agency(user=user, db=db).id
     else:

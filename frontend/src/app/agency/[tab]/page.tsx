@@ -2,6 +2,8 @@
 
 import DashboardShell from "@/components/DashboardShell";
 import PackageModal from "@/components/PackageModal";
+import PackageAvailabilityEditor from "@/components/PackageAvailabilityEditor";
+import PackageRejectionBanner from "@/components/PackageRejectionBanner";
 import { agencyNav } from "@/lib/dashboardNav";
 import {
   Agency,
@@ -19,6 +21,7 @@ import {
   Message,
   Notification,
   Package as PackageType,
+  PackageStatus,
   TripBooking,
   TripBookingChecklistItem,
   TripBookingDocument,
@@ -1638,7 +1641,7 @@ function AgencyPackages({ agencyId }: { agencyId: number }) {
     city: "",
     minPrice: "",
     maxPrice: "",
-    status: "all" as "all" | "draft" | "active" | "expired" | "archived",
+    status: "all" as "all" | PackageStatus,
     sort: "date_desc" as
       | "alpha_asc"
       | "alpha_desc"
@@ -1647,6 +1650,9 @@ function AgencyPackages({ agencyId }: { agencyId: number }) {
       | "date_desc"
       | "date_asc",
   });
+  const [notice, setNotice] = useState<{ type: "success" | "error"; message: string } | null>(null);
+  const [submittingId, setSubmittingId] = useState<number | null>(null);
+  const [availabilityPackage, setAvailabilityPackage] = useState<PackageType | null>(null);
 
   const load = useCallback(
     async (next = filters) => {
@@ -1702,6 +1708,24 @@ function AgencyPackages({ agencyId }: { agencyId: number }) {
     });
   };
 
+  const handleSubmitForReview = async (pkg: PackageType) => {
+    if (!confirm(t("agency_packages_confirm_submit"))) return;
+    setSubmittingId(pkg.id);
+    setNotice(null);
+    try {
+      await api.packages.submitForReview(pkg.id);
+      setNotice({ type: "success", message: t("agency_packages_submit_success") });
+      await load(filters);
+    } catch (err) {
+      setNotice({
+        type: "error",
+        message: err instanceof Error && err.message ? err.message : t("agency_packages_submit_failed"),
+      });
+    } finally {
+      setSubmittingId(null);
+    }
+  };
+
   const activeChips = useMemo(() => {
     const chips: { key: string; label: string; onRemove: () => void }[] = [];
     if (filters.q.trim()) chips.push({ key: "q", label: `${t("agency_packages_filter_search")}: ${filters.q.trim()}`, onRemove: () => setFilters((p) => ({ ...p, q: "" })) });
@@ -1719,6 +1743,8 @@ function AgencyPackages({ agencyId }: { agencyId: number }) {
     const base = "inline-flex items-center px-3 py-1 rounded-full text-xs font-black";
     if (v === "active") return <span className={`${base} bg-green-50 text-green-700`}>{t("package_status_active")}</span>;
     if (v === "draft") return <span className={`${base} bg-gray-100 text-gray-700`}>{t("package_status_draft")}</span>;
+    if (v === "pending") return <span className={`${base} bg-blue-50 text-blue-700`}>{t("package_status_pending")}</span>;
+    if (v === "rejected") return <span className={`${base} bg-red-50 text-red-700`}>{t("package_status_rejected")}</span>;
     if (v === "expired") return <span className={`${base} bg-amber-50 text-amber-700`}>{t("package_status_expired")}</span>;
     if (v === "archived") return <span className={`${base} bg-purple-50 text-purple-700`}>{t("package_status_archived")}</span>;
     return <span className={`${base} bg-gray-100 text-gray-700`}>{v}</span>;
@@ -1778,13 +1804,15 @@ function AgencyPackages({ agencyId }: { agencyId: number }) {
         <select
           value={filters.status}
           onChange={(e) =>
-            setFilters((p) => ({ ...p, status: e.target.value as "all" | "draft" | "active" | "expired" | "archived" }))
+            setFilters((p) => ({ ...p, status: e.target.value as "all" | PackageStatus }))
           }
           className="w-full bg-white border border-gray-200 rounded-2xl px-4 py-3 font-bold text-gray-900 focus:ring-2 focus:ring-blue-500"
         >
           <option value="all">{t("agency_packages_filter_status_all")}</option>
           <option value="draft">{t("package_status_draft")}</option>
+          <option value="pending">{t("package_status_pending")}</option>
           <option value="active">{t("package_status_active")}</option>
+          <option value="rejected">{t("package_status_rejected")}</option>
           <option value="expired">{t("package_status_expired")}</option>
           <option value="archived">{t("package_status_archived")}</option>
         </select>
@@ -1843,6 +1871,19 @@ function AgencyPackages({ agencyId }: { agencyId: number }) {
           {t("agency_packages_filter_button")}
         </button>
       </div>
+
+      {notice ? (
+        <div
+          role="status"
+          className={`mb-6 rounded-2xl px-5 py-4 text-sm font-black border ${
+            notice.type === "success"
+              ? "bg-green-50 border-green-100 text-green-900"
+              : "bg-red-50 border-red-100 text-red-900"
+          }`}
+        >
+          {notice.message}
+        </div>
+      ) : null}
 
       <div className="hidden md:block bg-white rounded-[2.5rem] border border-gray-100 shadow-sm p-6 mb-6">
         {FilterFields}
@@ -1956,6 +1997,9 @@ function AgencyPackages({ agencyId }: { agencyId: number }) {
                       <div className="flex flex-col gap-2">
                         <div className="truncate">{pkg.city || pkg.destination}{pkg.country ? `, ${pkg.country}` : ""}</div>
                         <div>{statusBadge(pkg.status)}</div>
+                        {(pkg.status || "").toLowerCase() === "rejected" ? (
+                          <PackageRejectionBanner packageId={pkg.id} />
+                        ) : null}
                       </div>
                     </td>
                     <td className="px-10 py-6 font-black text-gray-900">{formatPackageMoney(pkg)}</td>
@@ -1964,6 +2008,13 @@ function AgencyPackages({ agencyId }: { agencyId: number }) {
                     </td>
                     <td className="px-10 py-6 text-right">
                       <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setAvailabilityPackage(pkg)}
+                          className="text-sm font-black text-gray-900 hover:text-blue-700 transition-colors py-2.5 px-4 rounded-xl hover:bg-gray-50"
+                        >
+                          {t("agency_packages_manage_availability")}
+                        </button>
                         <button
                           type="button"
                           onClick={() => {
@@ -1991,41 +2042,33 @@ function AgencyPackages({ agencyId }: { agencyId: number }) {
                         >
                           {t("agency_packages_duplicate")}
                         </button>
+                        {pkg.status === "draft" || pkg.status === "rejected" ? (
+                          <button
+                            type="button"
+                            disabled={submittingId === pkg.id}
+                            onClick={() => void handleSubmitForReview(pkg)}
+                            className="text-sm font-black text-blue-700 hover:text-blue-800 transition-colors py-2.5 px-4 rounded-xl hover:bg-blue-50 disabled:opacity-60 disabled:cursor-not-allowed"
+                          >
+                            {submittingId === pkg.id ? t("agency_packages_submitting") : t("agency_packages_submit_for_review")}
+                          </button>
+                        ) : null}
                         {pkg.status === "archived" ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                void (async () => {
-                                  try {
-                                    const updated = await api.packages.setStatus(pkg.id, { status: "draft", reason: "restore" });
-                                    setPackages((prev) => prev.map((p) => (p.id === pkg.id ? updated : p)));
-                                  } catch {
-                                    alert(t("agency_packages_restore_failed"));
-                                  }
-                                })();
-                              }}
-                              className="text-sm font-black text-purple-700 hover:text-purple-800 transition-colors py-2.5 px-4 rounded-xl hover:bg-purple-50"
-                            >
-                              {t("agency_packages_restore_draft")}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                void (async () => {
-                                  try {
-                                    const updated = await api.packages.setStatus(pkg.id, { status: "active", reason: "restore" });
-                                    setPackages((prev) => prev.map((p) => (p.id === pkg.id ? updated : p)));
-                                  } catch {
-                                    alert(t("agency_packages_restore_failed"));
-                                  }
-                                })();
-                              }}
-                              className="text-sm font-black text-green-700 hover:text-green-800 transition-colors py-2.5 px-4 rounded-xl hover:bg-green-50"
-                            >
-                              {t("agency_packages_restore_active")}
-                            </button>
-                          </>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void (async () => {
+                                try {
+                                  const updated = await api.packages.setStatus(pkg.id, { status: "draft", reason: "restore" });
+                                  setPackages((prev) => prev.map((p) => (p.id === pkg.id ? updated : p)));
+                                } catch {
+                                  alert(t("agency_packages_restore_failed"));
+                                }
+                              })();
+                            }}
+                            className="text-sm font-black text-purple-700 hover:text-purple-800 transition-colors py-2.5 px-4 rounded-xl hover:bg-purple-50"
+                          >
+                            {t("agency_packages_restore_draft")}
+                          </button>
                         ) : (
                           <button
                             type="button"
@@ -2081,6 +2124,13 @@ function AgencyPackages({ agencyId }: { agencyId: number }) {
         }}
         editingPackage={editingPackage}
         agencyId={agencyId || 1}
+      />
+
+      <PackageAvailabilityEditor
+        isOpen={availabilityPackage !== null}
+        onClose={() => setAvailabilityPackage(null)}
+        packageId={availabilityPackage?.id ?? 0}
+        packageTitle={availabilityPackage?.title ?? ""}
       />
     </DashboardShell>
   );

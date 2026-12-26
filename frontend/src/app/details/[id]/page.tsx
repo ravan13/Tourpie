@@ -495,6 +495,22 @@ export default function PackageDetailsPage() {
             </div>
           ) : null}
 
+          {(displayPkg.excluded_services || []).length > 0 ? (
+            <div className="mb-12">
+              <h2 className="text-2xl font-bold mb-6">{t("details_excluded")}</h2>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {(displayPkg.excluded_services || []).map((item, i) => (
+                  <div key={i} className="flex items-center gap-3 p-4 bg-red-50 rounded-xl">
+                    <svg className="w-5 h-5 text-red-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M6 18L18 6M6 6l12 12" />
+                    </svg>
+                    <span className="font-semibold text-gray-700">{item}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : null}
+
           {displayPkg.agency ? (
             <div className="mb-12">
               <h2 className="text-2xl font-bold mb-4">{t("details_agency")}</h2>

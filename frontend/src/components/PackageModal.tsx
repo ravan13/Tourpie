@@ -39,7 +39,7 @@ export default function PackageModal({ isOpen, onClose, onSuccess, editingPackag
     duration_days: 0,
     capacity: 0,
     category: "Nature",
-    status: "active" as "draft" | "active" | "expired" | "archived",
+    status: "draft" as "draft" | "pending" | "active" | "rejected" | "expired" | "archived",
     start_date: "",
     end_date: "",
     highlights: "",
@@ -58,8 +58,14 @@ export default function PackageModal({ isOpen, onClose, onSuccess, editingPackag
   const [urlToAdd, setUrlToAdd] = useState("");
   const [imageBusy, setImageBusy] = useState(false);
   const [imageError, setImageError] = useState<string | null>(null);
+  const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState({ done: 0, total: 0 });
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [brokenImages, setBrokenImages] = useState<Record<string, true>>({});
+  const [includedServices, setIncludedServices] = useState<string[]>([]);
+  const [excludedServices, setExcludedServices] = useState<string[]>([]);
+  const [includedDraft, setIncludedDraft] = useState("");
+  const [excludedDraft, setExcludedDraft] = useState("");
   const [loading, setLoading] = useState(false);
 
   useEffect(() => {
@@ -76,7 +82,7 @@ export default function PackageModal({ isOpen, onClose, onSuccess, editingPackag
           typeof editingPackage?.duration_days === "number" && Number.isFinite(editingPackage.duration_days) ? editingPackage.duration_days : 0,
         capacity: typeof editingPackage?.capacity === "number" && Number.isFinite(editingPackage.capacity) ? editingPackage.capacity : 0,
         category: editingPackage?.category || "Nature",
-        status: (editingPackage?.status as "draft" | "active" | "expired" | "archived") || "active",
+        status: (editingPackage?.status as "draft" | "pending" | "active" | "rejected" | "expired" | "archived") || "draft",
         start_date:
           typeof editingPackage?.start_date === "string"
             ? editingPackage.start_date.slice(0, 10)
@@ -117,9 +123,20 @@ export default function PackageModal({ isOpen, onClose, onSuccess, editingPackag
           .filter(Boolean)
       );
 
+      const normalizeServices = (value: string[] | undefined) =>
+        Array.isArray(value)
+          ? value.filter((v) => typeof v === "string" && v.trim()).map((v) => v.trim())
+          : [];
+      setIncludedServices(normalizeServices(editingPackage?.included_services));
+      setExcludedServices(normalizeServices(editingPackage?.excluded_services));
+      setIncludedDraft("");
+      setExcludedDraft("");
+
       setUrlToAdd("");
       setImageBusy(false);
       setImageError(null);
+      setUploading(false);
+      setUploadProgress({ done: 0, total: 0 });
       setDragIndex(null);
       setBrokenImages({});
       setLoading(false);
@@ -183,55 +200,72 @@ export default function PackageModal({ isOpen, onClose, onSuccess, editingPackag
     setUrlToAdd("");
   };
 
-  const readFileAsDataUrl = (file: File) => {
-    return new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onerror = () => reject(new Error(t("package_modal_error_read_file")));
-      reader.onload = () => resolve(String(reader.result || ""));
-      reader.readAsDataURL(file);
-    });
-  };
-
   const addFiles = async (fileList: FileList | null) => {
     if (!fileList || fileList.length === 0) return;
     setImageError(null);
-    const allowedTypes = new Set([
-      "image/jpeg",
-      "image/png",
-      "image/webp",
-      "image/gif",
-      "image/svg+xml",
-      "image/jpg",
-    ]);
-    const maxSizeBytes = 5 * 1024 * 1024;
-    const next: string[] = [];
-    setImageBusy(true);
+    const allowedTypes = new Set(["image/jpeg", "image/png", "image/webp", "image/jpg"]);
+    const maxSizeBytes = 10 * 1024 * 1024;
+    const files = Array.from(fileList);
+    setUploading(true);
+    setUploadProgress({ done: 0, total: files.length });
+    const uploaded: string[] = [];
+    let done = 0;
     try {
-      for (const file of Array.from(fileList)) {
+      for (const file of files) {
         const ext = file.name.split(".").pop()?.toLowerCase() || "";
         const okType =
-          (file.type && allowedTypes.has(file.type)) ||
-          ["jpg", "jpeg", "png", "webp", "gif", "svg"].includes(ext);
+          (file.type && allowedTypes.has(file.type)) || ["jpg", "jpeg", "png", "webp"].includes(ext);
         if (!okType) {
           setImageError(t("package_modal_error_unsupported_image_type"));
+          done += 1;
+          setUploadProgress({ done, total: files.length });
           continue;
         }
         if (file.size > maxSizeBytes) {
           setImageError(t("package_modal_error_image_too_large"));
+          done += 1;
+          setUploadProgress({ done, total: files.length });
           continue;
         }
-        const dataUrl = await readFileAsDataUrl(file);
-        if (!dataUrl.startsWith("data:image/")) {
-          setImageError(t("package_modal_error_unsupported_image_data"));
-          continue;
+        try {
+          const result = await api.uploads.file(file, "package_image");
+          const url = (result?.url || result?.file_url || "").trim();
+          if (url) {
+            uploaded.push(url);
+          } else {
+            setImageError(t("package_modal_error_upload_failed"));
+          }
+        } catch {
+          setImageError(t("package_modal_error_upload_failed"));
         }
-        next.push(dataUrl);
+        done += 1;
+        setUploadProgress({ done, total: files.length });
       }
     } finally {
-      setImageBusy(false);
+      setUploading(false);
     }
-    if (next.length) {
-      setImages((prev) => [...prev, ...next]);
+    if (uploaded.length) {
+      setImages((prev) => [...prev, ...uploaded]);
+    }
+  };
+
+  const addServiceItem = (kind: "included" | "excluded") => {
+    const draft = (kind === "included" ? includedDraft : excludedDraft).trim();
+    if (!draft) return;
+    if (kind === "included") {
+      setIncludedServices((prev) => (prev.includes(draft) ? prev : [...prev, draft]));
+      setIncludedDraft("");
+    } else {
+      setExcludedServices((prev) => (prev.includes(draft) ? prev : [...prev, draft]));
+      setExcludedDraft("");
+    }
+  };
+
+  const removeServiceItem = (kind: "included" | "excluded", index: number) => {
+    if (kind === "included") {
+      setIncludedServices((prev) => prev.filter((_, i) => i !== index));
+    } else {
+      setExcludedServices((prev) => prev.filter((_, i) => i !== index));
     }
   };
 
@@ -257,6 +291,12 @@ export default function PackageModal({ isOpen, onClose, onSuccess, editingPackag
     const token = getStoredToken();
     if (!token) {
       alert(t("package_modal_error_login_required"));
+      setLoading(false);
+      return;
+    }
+
+    if (uploading) {
+      alert(t("package_modal_error_upload_in_progress"));
       setLoading(false);
       return;
     }
@@ -327,6 +367,8 @@ export default function PackageModal({ isOpen, onClose, onSuccess, editingPackag
         .split(",")
         .map((h) => h.trim())
         .filter(Boolean),
+      included_services: includedServices,
+      excluded_services: excludedServices,
       images,
     };
 
@@ -419,14 +461,18 @@ export default function PackageModal({ isOpen, onClose, onSuccess, editingPackag
               <select
                 value={formData.status}
                 onChange={(e) =>
-                  setFormData({ ...formData, status: e.target.value as "draft" | "active" | "expired" | "archived" })
+                  setFormData({ ...formData, status: e.target.value as "draft" | "pending" | "active" | "rejected" | "expired" | "archived" })
                 }
                 className="w-full bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900"
               >
                 <option value="draft">{t("package_status_draft")}</option>
-                <option value="active">{t("package_status_active")}</option>
                 <option value="expired">{t("package_status_expired")}</option>
                 <option value="archived">{t("package_status_archived")}</option>
+                {formData.status === "active" || formData.status === "pending" || formData.status === "rejected" ? (
+                  <option value={formData.status} disabled>
+                    {t(`package_status_${formData.status}`)}
+                  </option>
+                ) : null}
               </select>
             </div>
 
@@ -670,7 +716,7 @@ export default function PackageModal({ isOpen, onClose, onSuccess, editingPackag
                   <div className="flex flex-col sm:flex-row gap-3 items-start sm:items-center">
                     <input
                       type="file"
-                      accept="image/jpeg,image/png,image/webp,image/gif,image/svg+xml"
+                      accept="image/jpeg,image/png,image/webp"
                       multiple
                       onChange={(e) => void addFiles(e.target.files)}
                       className="block w-full text-sm text-gray-600 file:mr-4 file:py-3 file:px-5 file:rounded-xl file:border-0 file:bg-gray-100 file:text-gray-900 file:font-bold hover:file:bg-blue-50"
@@ -679,6 +725,15 @@ export default function PackageModal({ isOpen, onClose, onSuccess, editingPackag
                       {t("package_modal_drag_hint")}
                     </div>
                   </div>
+
+                  {uploading ? (
+                    <div className="text-sm font-bold text-blue-600">
+                      {t("package_modal_uploading", {
+                        done: uploadProgress.done,
+                        total: uploadProgress.total,
+                      })}
+                    </div>
+                  ) : null}
 
                   {imageError ? <div className="text-sm font-bold text-red-600">{imageError}</div> : null}
 
@@ -761,6 +816,76 @@ export default function PackageModal({ isOpen, onClose, onSuccess, editingPackag
               </div>
             </div>
 
+            {(["included", "excluded"] as const).map((kind) => {
+              const items = kind === "included" ? includedServices : excludedServices;
+              const draft = kind === "included" ? includedDraft : excludedDraft;
+              const setDraft = kind === "included" ? setIncludedDraft : setExcludedDraft;
+              const addLabel =
+                kind === "included"
+                  ? t("package_modal_label_included_services")
+                  : t("package_modal_label_excluded_services");
+              return (
+                <div key={kind} className="md:col-span-1">
+                  <label className="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">
+                    {addLabel}
+                  </label>
+                  <div className="rounded-2xl border border-gray-200 bg-white p-4">
+                    <div className="flex flex-col sm:flex-row gap-3">
+                      <input
+                        type="text"
+                        value={draft}
+                        onChange={(e) => setDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            addServiceItem(kind);
+                          }
+                        }}
+                        className="flex-1 bg-white border border-gray-200 rounded-xl px-4 py-3 focus:ring-2 focus:ring-blue-500 font-medium text-gray-900 placeholder-gray-400"
+                        placeholder={
+                          kind === "included"
+                            ? t("package_modal_placeholder_included_services")
+                            : t("package_modal_placeholder_excluded_services")
+                        }
+                      />
+                      <button
+                        type="button"
+                        disabled={!draft.trim()}
+                        onClick={() => addServiceItem(kind)}
+                        className="bg-blue-600 hover:bg-blue-700 disabled:bg-gray-100 disabled:text-gray-400 text-white font-bold px-5 py-3 rounded-xl transition"
+                      >
+                        {t("package_modal_button_add_service")}
+                      </button>
+                    </div>
+                    {items.length ? (
+                      <ul className="mt-3 flex flex-wrap gap-2">
+                        {items.map((item, idx) => (
+                          <li
+                            key={`${idx}-${item}`}
+                            className="flex items-center gap-2 bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 text-sm font-semibold text-gray-700"
+                          >
+                            <span>{item}</span>
+                            <button
+                              type="button"
+                              onClick={() => removeServiceItem(kind, idx)}
+                              aria-label={t("package_modal_aria_remove")}
+                              className="text-gray-400 hover:text-red-600 font-black"
+                            >
+                              ✕
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <div className="mt-3 text-xs font-bold text-gray-400">
+                        {t("package_modal_services_empty")}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
             <div className="md:col-span-2">
               <label className="block text-xs font-bold text-gray-400 uppercase tracking-widest mb-2">
                 {t("package_modal_label_highlights")}
@@ -783,7 +908,7 @@ export default function PackageModal({ isOpen, onClose, onSuccess, editingPackag
                 {t("common_cancel")}
               </button>
               <button
-                disabled={loading}
+                disabled={loading || uploading}
                 type="submit"
                 className="flex-2 bg-blue-600 hover:bg-blue-700 text-white font-bold py-4 px-12 rounded-2xl transition duration-200 shadow-lg shadow-blue-100 disabled:bg-gray-100 disabled:text-gray-400"
               >

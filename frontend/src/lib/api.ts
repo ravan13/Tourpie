@@ -393,12 +393,15 @@ export async function fetchApi(endpoint: string, options: RequestInit = {}) {
   }
 }
 
+export type PackageStatus = "draft" | "pending" | "active" | "rejected" | "archived" | "expired";
+
 export interface Package {
   id: number;
   title: string;
   description: string;
   price: number;
-  status?: "draft" | "active" | "expired" | "archived";
+  status?: PackageStatus;
+  rejection_reason?: string | null;
   pricing_mode?: "auto" | "manual";
   base_currency?: import("@/context/LanguageContext").Currency;
   prices?: Partial<Record<import("@/context/LanguageContext").Currency, number>> | null;
@@ -419,6 +422,8 @@ export interface Package {
   image_url: string;
   images?: string[];
   highlights?: string[];
+  included_services?: string[];
+  excluded_services?: string[];
   category?: string;
   agency_id: number;
   agency?: {
@@ -557,6 +562,23 @@ export type AgencyAvailabilityEntry = {
   capacity_override: number | null;
   created_at: string;
   updated_at: string;
+};
+
+export type PackageAvailabilityEntry = {
+  id: number;
+  package_id: number;
+  date: string;
+  is_blocked: boolean;
+  capacity_override: number | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type PackageModerationInfo = {
+  package_id: number;
+  status: PackageStatus | null;
+  rejection_reason: string | null;
+  rejected_at: string | null;
 };
 
 export type AgencyCustomerSummary = {
@@ -758,7 +780,7 @@ export interface PackageCreate {
   title: string;
   description: string;
   price: number;
-  status?: "draft" | "active" | "expired" | "archived";
+  status?: PackageStatus;
   pricing_mode?: "auto" | "manual";
   base_currency?: import("@/context/LanguageContext").Currency;
   prices?: Partial<Record<import("@/context/LanguageContext").Currency, number>> | null;
@@ -772,6 +794,8 @@ export interface PackageCreate {
   end_date?: string | null;
   image_url: string;
   highlights?: string[];
+  included_services?: string[];
+  excluded_services?: string[];
   images?: string[];
   agency_id: number;
 }
@@ -1272,7 +1296,7 @@ export interface TripRequestAgencyMatch {
   } | null;
 }
 
-export type UploadPurpose = "booking_document" | "agency_media";
+export type UploadPurpose = "booking_document" | "agency_media" | "package_image";
 
 export interface UploadedFile {
   url: string;
@@ -1291,7 +1315,7 @@ export const api = {
       city?: string;
       minPrice?: number;
       maxPrice?: number;
-      status?: "draft" | "active" | "expired" | "archived";
+      status?: PackageStatus;
       q?: string;
       sortBy?: "date" | "price" | "alpha";
       sortOrder?: "asc" | "desc";
@@ -1309,9 +1333,17 @@ export const api = {
       if (params.sortOrder) sp.set("sortOrder", params.sortOrder);
       return fetchApi(`/packages/agency/me?${sp.toString()}`);
     },
-    setStatus: (id: number, data: { status: "draft" | "active" | "expired" | "archived"; reason?: string | null }): Promise<Package> =>
+    setStatus: (id: number, data: { status: PackageStatus; reason?: string | null }): Promise<Package> =>
       fetchApi(`/packages/${id}/status`, { method: "PATCH", body: JSON.stringify({ status: data.status, reason: data.reason ?? null }) }),
-    duplicate: (id: number, data?: { start_date?: string | null; end_date?: string | null; status?: "draft" | "active" | "expired" | "archived" }): Promise<Package> =>
+    submitForReview: (id: number): Promise<Package> =>
+      fetchApi(`/packages/${id}/submit`, { method: "POST" }),
+    listPending: (skip = 0, limit = 100): Promise<Package[]> =>
+      fetchApi(`/packages/pending?skip=${skip}&limit=${limit}`),
+    approve: (id: number): Promise<Package> =>
+      fetchApi(`/packages/${id}/approve`, { method: "POST" }),
+    reject: (id: number, reason: string): Promise<Package> =>
+      fetchApi(`/packages/${id}/reject`, { method: "POST", body: JSON.stringify({ reason }) }),
+    duplicate: (id: number, data?: { start_date?: string | null; end_date?: string | null; status?: PackageStatus }): Promise<Package> =>
       fetchApi(`/packages/${id}/duplicate`, { method: "POST", body: JSON.stringify({ start_date: data?.start_date ?? null, end_date: data?.end_date ?? null, status: data?.status ?? "draft" }) }),
     search: (
       budget?: number,
@@ -1406,6 +1438,31 @@ export const api = {
       }),
     delete: (id: number): Promise<{ message: string }> =>
       fetchApi(`/packages/${id}`, { method: "DELETE" }),
+    getAvailability: (id: number, start?: string, end?: string): Promise<PackageAvailabilityEntry[]> => {
+      const params = new URLSearchParams();
+      if (start) params.set("start", start);
+      if (end) params.set("end", end);
+      const q = params.toString();
+      return fetchApi(`/packages/${id}/availability${q ? `?${q}` : ""}`);
+    },
+    upsertAvailability: (
+      id: number,
+      date: string,
+      isBlocked?: boolean | null,
+      capacityOverride?: number | null
+    ): Promise<PackageAvailabilityEntry> =>
+      fetchApi(`/packages/${id}/availability`, {
+        method: "PUT",
+        body: JSON.stringify({
+          date,
+          is_blocked: isBlocked ?? null,
+          capacity_override: capacityOverride ?? null,
+        }),
+      }),
+    deleteAvailability: (id: number, date: string): Promise<{ message: string }> =>
+      fetchApi(`/packages/${id}/availability/${encodeURIComponent(date)}`, { method: "DELETE" }),
+    getModeration: (id: number): Promise<PackageModerationInfo> =>
+      fetchApi(`/packages/${id}/moderation`),
   },
   recommendations: {
     getTrending: (limit = 5): Promise<Package[]> => 

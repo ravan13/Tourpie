@@ -42,6 +42,7 @@ export type MarketplacePackage = Package & {
   marketplace_review_count?: number;
   discount_price?: number | null;
   included_services?: string[];
+  excluded_services?: string[];
   available_date_ranges?: MarketplaceDateRange[];
 };
 

@@ -2027,6 +2027,218 @@ function AdminDisputes() {
   );
 }
 
+function AdminPendingPackageQueue() {
+  const { t, formatCurrency } = useLanguage();
+  const [loading, setLoading] = useState(true);
+  const [acting, setActing] = useState(false);
+  const [items, setItems] = useState<import("@/lib/api").Package[]>([]);
+  const [rejecting, setRejecting] = useState<import("@/lib/api").Package | null>(null);
+  const [reason, setReason] = useState("");
+  const [reasonError, setReasonError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<{ type: "success" | "error"; text: string } | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setLoading(true);
+      const rows = await api.packages.listPending(0, 200);
+      setItems(rows);
+    } catch {
+      setItems([]);
+      setNotice({ type: "error", text: t("admin_pending_failed") });
+    } finally {
+      setLoading(false);
+    }
+  }, [t]);
+
+  useEffect(() => {
+    const id = window.setTimeout(() => void load(), 0);
+    return () => clearTimeout(id);
+  }, [load]);
+
+  const handleApprove = async (pkg: import("@/lib/api").Package) => {
+    if (!confirm(t("admin_pending_confirm_approve"))) return;
+    setActing(true);
+    setNotice(null);
+    try {
+      await api.packages.approve(pkg.id);
+      setNotice({ type: "success", text: t("admin_pending_approve_success") });
+      await load();
+    } catch (err) {
+      setNotice({ type: "error", text: err instanceof Error && err.message ? err.message : t("admin_pending_failed") });
+    } finally {
+      setActing(false);
+    }
+  };
+
+  const openReject = (pkg: import("@/lib/api").Package) => {
+    setRejecting(pkg);
+    setReason("");
+    setReasonError(null);
+    setNotice(null);
+  };
+
+  const closeReject = () => {
+    setRejecting(null);
+    setReason("");
+    setReasonError(null);
+  };
+
+  const submitReject = async () => {
+    if (!rejecting) return;
+    if (!reason.trim()) {
+      setReasonError(t("admin_pending_reject_reason_required"));
+      return;
+    }
+    if (!confirm(t("admin_pending_reject_confirm"))) return;
+    setActing(true);
+    setNotice(null);
+    try {
+      await api.packages.reject(rejecting.id, reason.trim());
+      setNotice({ type: "success", text: t("admin_pending_reject_success") });
+      closeReject();
+      await load();
+    } catch (err) {
+      setNotice({ type: "error", text: err instanceof Error && err.message ? err.message : t("admin_pending_failed") });
+    } finally {
+      setActing(false);
+    }
+  };
+
+  return (
+    <div className="bg-white rounded-[2.5rem] border border-gray-100 shadow-sm overflow-hidden mb-6">
+      <div className="px-10 py-8 border-b border-gray-50 bg-gray-50/30">
+        <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+          <div>
+            <div className="text-lg font-black text-gray-900">{t("admin_pending_title")}</div>
+            <div className="text-sm text-gray-500 font-medium mt-1">{t("admin_pending_subtitle")}</div>
+          </div>
+          <button
+            type="button"
+            disabled={loading || acting}
+            onClick={() => void load()}
+            className="bg-white border border-gray-200 hover:bg-gray-50 text-gray-900 font-black px-4 py-2 rounded-2xl transition disabled:opacity-60"
+          >
+            {t("admin_users_refresh")}
+          </button>
+        </div>
+        {notice ? (
+          <div className="mt-4">
+            <NoticeBanner notice={notice} />
+          </div>
+        ) : null}
+      </div>
+
+      {loading ? (
+        <div className="p-10 text-center font-bold text-gray-500">{t("common_loading")}</div>
+      ) : items.length === 0 ? (
+        <div className="p-10 text-center">
+          <div className="text-6xl">🕒</div>
+          <div className="mt-4 text-xl font-black text-gray-900">{t("admin_pending_empty")}</div>
+        </div>
+      ) : (
+        <div className="divide-y divide-gray-50">
+          {items.map((p) => {
+            const base = (p.base_currency as import("@/context/LanguageContext").Currency) || "USD";
+            const image = (p.images && p.images[0]) || p.image_url;
+            const submittedAt = p.updated_at || p.created_at;
+            return (
+              <div key={p.id} className="px-10 py-6 flex flex-col lg:flex-row lg:items-start gap-5">
+                <div className="h-24 w-32 flex-shrink-0 overflow-hidden rounded-2xl bg-gray-100 border border-gray-100">
+                  {image ? (
+                    <img src={image} alt={p.title} className="h-full w-full object-cover" />
+                  ) : (
+                    <div className="h-full w-full flex items-center justify-center text-2xl">🧳</div>
+                  )}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="font-black text-gray-900">{p.title}</div>
+                  <div className="text-xs text-gray-400 mt-1">#{p.id}</div>
+                  <div className="text-sm text-gray-600 font-bold mt-2">
+                    {[p.city, p.country, p.destination].filter(Boolean).join(" • ") || "—"}
+                  </div>
+                  <div className="text-sm text-gray-600 font-bold mt-1">
+                    <span className="font-black text-gray-400 uppercase tracking-widest text-xs mr-2">{t("admin_pending_agency")}</span>
+                    {p.agency?.name || "—"}
+                    {p.agency?.contact_email ? ` • ${p.agency.contact_email}` : ""}
+                  </div>
+                  {submittedAt ? (
+                    <div className="text-sm text-gray-500 font-medium mt-1">
+                      <span className="font-black text-gray-400 uppercase tracking-widest text-xs mr-2">{t("admin_pending_submitted")}</span>
+                      {new Date(submittedAt).toLocaleDateString()}
+                    </div>
+                  ) : null}
+                </div>
+                <div className="flex lg:flex-col items-center gap-3 flex-shrink-0">
+                  <div className="font-black text-gray-900">{formatCurrency(Number(p.price || 0), base)}</div>
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={acting}
+                      onClick={() => void handleApprove(p)}
+                      className="min-h-[44px] px-5 inline-flex items-center justify-center rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white font-black transition disabled:opacity-60"
+                    >
+                      {t("admin_pending_approve")}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={acting}
+                      onClick={() => openReject(p)}
+                      className="min-h-[44px] px-5 inline-flex items-center justify-center rounded-2xl border border-red-200 bg-red-50 hover:bg-red-100 text-red-800 font-black transition disabled:opacity-60"
+                    >
+                      {t("admin_pending_reject")}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {rejecting ? (
+        <div className="fixed inset-0 z-[150] bg-black/40 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-lg bg-white rounded-[2rem] p-8 shadow-xl">
+            <div className="text-xl font-black text-gray-900">{t("admin_pending_reject_title")}</div>
+            <div className="mt-1 text-sm font-bold text-gray-500">{rejecting.title}</div>
+            <label className="mt-6 block text-xs font-black text-gray-400 uppercase tracking-widest mb-2">
+              {t("admin_pending_reject_reason_label")}
+            </label>
+            <textarea
+              value={reason}
+              onChange={(e) => {
+                setReason(e.target.value);
+                if (reasonError) setReasonError(null);
+              }}
+              rows={4}
+              placeholder={t("admin_pending_reject_reason_ph")}
+              className="w-full bg-white border border-gray-200 rounded-2xl px-4 py-3 font-medium text-gray-900 focus:ring-2 focus:ring-blue-500"
+            />
+            {reasonError ? <div className="mt-2 text-sm font-black text-red-600">{reasonError}</div> : null}
+            <div className="mt-6 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={acting}
+                onClick={closeReject}
+                className="min-h-[44px] px-5 rounded-2xl border border-gray-200 bg-white hover:bg-gray-50 text-gray-900 font-black transition disabled:opacity-60"
+              >
+                {t("admin_pending_cancel")}
+              </button>
+              <button
+                type="button"
+                disabled={acting}
+                onClick={() => void submitReject()}
+                className="min-h-[44px] px-5 rounded-2xl bg-red-600 hover:bg-red-700 text-white font-black transition disabled:opacity-60"
+              >
+                {t("admin_pending_reject")}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 function AdminPackages() {
   const { t, formatCurrency } = useLanguage();
   const nav = useMemo(() => adminNav(t), [t]);
@@ -2183,6 +2395,7 @@ function AdminPackages() {
 
   return (
     <DashboardShell title={t("admin_nav_packages")} subtitle={t("admin_packages_subtitle")} nav={nav}>
+      <AdminPendingPackageQueue />
       <div className="bg-white rounded-[2.5rem] border border-gray-100 shadow-sm overflow-hidden">
         <div className="px-10 py-8 border-b border-gray-50 bg-gray-50/30">
           <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
